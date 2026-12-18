@@ -1,0 +1,14 @@
+<resources>
+    <style name="Control">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:layout_marginTop">10dp</item>
+        <item name="android:padding">12dp</item>
+        <item name="android:background">@drawable/focus</item>
+        <item name="android:textColor">#FFFFFF</item>
+        <item name="android:textColorHint">#CAD4DD</item>
+        <item name="android:textSize">17sp</item>
+        <item name="android:singleLine">true</item>
+    </style>
+</resources>

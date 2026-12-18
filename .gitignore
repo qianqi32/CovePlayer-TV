@@ -1,0 +1,7 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+参考项目/
+/docs/

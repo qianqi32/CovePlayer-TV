@@ -1,0 +1,60 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="#10151E" android:orientation="vertical"
+    android:gravity="center" android:padding="24dp">
+    <LinearLayout android:id="@+id/login" android:orientation="horizontal"
+        android:layout_width="match_parent" android:layout_height="0dp"
+        android:layout_weight="1" android:gravity="center">
+        <TextView android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:gravity="center"
+            android:text="CovePlayer TV Lite" android:textColor="#81E5D2" android:textSize="28sp" />
+        <ScrollView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:padding="10dp">
+                <EditText android:id="@+id/server" style="@style/Control"
+                    android:hint="服务器 · https://" android:inputType="textUri" />
+                <EditText android:id="@+id/name" style="@style/Control"
+                    android:hint="用户名" android:inputType="textNoSuggestions" />
+                <EditText android:id="@+id/password" style="@style/Control"
+                    android:hint="密码" android:saveEnabled="false" android:inputType="textPassword" />
+                <Button android:id="@+id/submit" style="@style/Control" android:text="登录" />
+                <Button android:id="@+id/accounts" style="@style/Control" android:text="已保存账号" />
+            </LinearLayout>
+        </ScrollView>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/tools" android:visibility="gone"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical">
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:gravity="center_vertical" android:orientation="horizontal">
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:text="Cove  /  Lite" android:textColor="#81E5D2" android:textSize="20sp" />
+            <LinearLayout android:id="@+id/nav" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:gravity="end" android:orientation="horizontal" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="12dp" android:orientation="horizontal">
+            <ImageView android:id="@+id/cover" android:layout_width="156dp" android:layout_height="108dp"
+                android:layout_marginRight="16dp" android:scaleType="centerCrop" />
+            <LinearLayout android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:orientation="vertical">
+                <TextView android:id="@+id/heading" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:maxLines="1" android:ellipsize="end"
+                    android:textSize="22sp" android:textColor="#FFFFFF" />
+                <TextView android:id="@+id/description" android:layout_width="match_parent"
+                    android:layout_height="wrap_content" android:maxLines="3" android:ellipsize="end"
+                    android:textSize="16sp" android:textColor="#CAD4DD" />
+            </LinearLayout>
+        </LinearLayout>
+        <HorizontalScrollView android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:focusable="false" android:scrollbars="none">
+            <LinearLayout android:id="@+id/actions" android:layout_width="wrap_content"
+                android:layout_height="wrap_content" android:orientation="horizontal" />
+        </HorizontalScrollView>
+    </LinearLayout>
+    <androidx.recyclerview.widget.RecyclerView android:id="@+id/shelf"
+        android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1"
+        android:visibility="gone" />
+    <TextView android:id="@+id/status" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:textColor="#FFCBA8" android:textSize="16sp" android:layout_marginTop="8dp" />
+</LinearLayout>

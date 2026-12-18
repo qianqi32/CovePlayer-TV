@@ -1,0 +1,8 @@
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+rootProject.name = 'CovePlayer-TV'
+include ':core', ':app-modern', ':app-lite'
