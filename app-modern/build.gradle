@@ -4,6 +4,7 @@ apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 android {
     namespace = 'com.coveplayer.tv'
     compileSdk = 37
+    ndkVersion = '28.2.13676358'
     defaultConfig {
         applicationId = 'com.coveplayer.tv'
         minSdk = 23
@@ -20,15 +21,19 @@ android {
     }
 }
 
+apply from: 'kernels.gradle'
+
 dependencies {
     implementation project(':core')
+    implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
+    implementation 'org.slf4j:slf4j-nop:1.7.36'
+    implementation 'com.google.zxing:core:3.3.3'
     implementation 'androidx.activity:activity-compose:1.12.4'
     implementation 'androidx.compose.ui:ui:1.12.1'
     implementation 'androidx.compose.foundation:foundation:1.12.1'
     implementation 'androidx.tv:tv-material:1.1.0'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'io.coil-kt:coil-compose:2.7.0'
-    implementation 'io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0'
     ['exoplayer', 'exoplayer-hls', 'exoplayer-dash', 'ui', 'datasource-okhttp'].each { module ->
         implementation "androidx.media3:media3-$module:1.11.1"
     }

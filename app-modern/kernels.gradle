@@ -1,0 +1,66 @@
+import java.util.zip.ZipFile
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+// 只在构建时读取原版已下载的 SDK，播放器运行时完全离线加载。
+def original = rootProject.file(findProperty('coveSource') ?: '../CovePlayer')
+def mdk = new File(original, 'third_party/fvp/android/mdk-sdk')
+def mpv = new File(original, 'build/media_kit_libs_android_video/v1.1.7')
+def headers = new File(original, 'build/windows/x64/libmpv/include')
+def notices = new File(original, 'assets/licenses')
+android {
+    externalNativeBuild.cmake {
+        path = file('src/main/cpp/CMakeLists.txt')
+        version = '3.22.1'
+    }
+    defaultConfig.externalNativeBuild.cmake {
+        arguments '-DANDROID_STL=c++_shared', "-DMDK_ROOT=$mdk", "-DMPV_ROOT=$mpv", "-DMPV_INCLUDE=$headers"
+    }
+    sourceSets.main.assets.srcDir notices
+}
+
+configurations { nextlibArchive { transitive = false } }
+// Nextlib 和 MDK 分别针对不同版本的 libass 构建。同步改写 Nextlib 的 SONAME 和依赖名。
+def isolated = tasks.register('isolateNextlib') {
+    def output = layout.buildDirectory.file('generated/nextlib/isolated.aar')
+    inputs.files(configurations.nextlibArchive)
+    inputs.dir(new File(mdk, 'lib'))
+    outputs.file(output)
+    doLast {
+        def target = output.get().asFile
+        target.parentFile.mkdirs()
+        new ZipFile(configurations.nextlibArchive.singleFile).withCloseable { source ->
+            new ZipOutputStream(target.newOutputStream()).withCloseable { zip ->
+                source.entries().each { entry ->
+                    String name = entry.name
+                    byte[] bytes = source.getInputStream(entry).withCloseable { it.bytes }
+                    if (name.endsWith('/libass.so') || name.endsWith('/libmedia3ext.so')) {
+                        String binary = new String(bytes, 'ISO-8859-1')
+                        String needle = 'libass.so\u0000'
+                        if (binary.count(needle) != 1) throw new GradleException("无法隔离 $name 的 libass")
+                        bytes = binary.replace(needle, 'libcas.so\u0000').getBytes('ISO-8859-1')
+                        name = name.replace('/libass.so', '/libcas.so')
+                    }
+                    zip.putNextEntry(new ZipEntry(name))
+                    zip.write(bytes)
+                    zip.closeEntry()
+                }
+                new File(mdk, 'lib').eachDir { abi ->
+                    ['libffmpeg.so', 'libass.so'].each { name ->
+                        def lib = new File(abi, name)
+                        if (lib.exists()) {
+                            zip.putNextEntry(new ZipEntry("jni/${abi.name}/$name"))
+                            lib.withInputStream { it.transferTo(zip) }
+                            zip.closeEntry()
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+dependencies {
+    nextlibArchive 'io.github.anilbeesetti:nextlib-media3ext:1.11.1-0.19.0'
+    implementation files(isolated)
+}

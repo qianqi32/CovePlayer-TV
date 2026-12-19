@@ -15,7 +15,7 @@ android {
     buildTypes {
         configureEach {
             minifyEnabled true
-            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt')
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'smb.pro'
         }
     }
     sourceSets.main {
@@ -27,6 +27,9 @@ android {
 
 dependencies {
     implementation project(':core')
+    implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
+    implementation 'org.slf4j:slf4j-nop:1.7.36'
+    implementation 'com.google.zxing:core:3.3.3'
     implementation 'androidx.recyclerview:recyclerview:1.3.0'
     implementation 'com.squareup.okhttp3:okhttp:3.12.13'
     implementation 'com.squareup.picasso:picasso:2.8'
