@@ -1,16 +1,24 @@
 package com.coveplayer.client
 
 import com.coveplayer.core.Account
+import com.coveplayer.core.HttpsOrigin
 import com.coveplayer.core.Page
 import com.coveplayer.core.Video
+import com.coveplayer.core.Version
 import com.coveplayer.core.Query
 import com.coveplayer.core.Server
 import com.coveplayer.core.ServerError
 import com.coveplayer.core.Transport
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URISyntaxException
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -18,78 +26,208 @@ import okhttp3.RequestBody
 import org.json.JSONException
 import org.json.JSONObject
 
-class Library(val server: Server, val images: OkHttpClient, val query: Query,
-              val page: Page, val item: Video? = null, val resume: List<Video> = emptyList()) {
+internal fun Video.mediaInformation(version: Version? = null) = buildList {
+    add(title)
+    if (metadata.isNotBlank()) add(metadata)
+    sources.filter { version == null || it.id == version.id }.forEach { source ->
+        add(source.name)
+        if (source.format.isNotEmpty()) add(source.format)
+        if (source.audio.isNotEmpty()) add("音轨   " + source.audio.joinToString("、") { it.label })
+        if (source.subtitles.isNotEmpty()) add("字幕   " + source.subtitles.joinToString("、") { it.label })
+    }
+    if (chapters.isNotEmpty()) add("章节   " + chapters.joinToString("、") { it.name })
+}
+
+class Library internal constructor(val server: Server, val images: OkHttpClient, val query: Query,
+              val page: Page, val item: Video? = null, val resume: List<Video> = emptyList(),
+              internal val cache: MediaCache, internal val stale: Boolean = false) {
     val videos get() = page.videos
     var focus = 0
     var row = 0
-    var cardSelected = false
+    var cardSelected = item == null && (videos.isNotEmpty() || resume.isNotEmpty())
+    var actionIndex = 0
 
-    fun load(next: Query): Library {
-        val detail = next.detail?.let(server::details)
+    internal fun resourcePage() = Library(server, images, Query("资源库", resources = true),
+        Page(emptyList(), false), cache = cache)
+
+    internal fun folderPage() = Library(server, images, Query("我的媒体库", folderPicker = true),
+        Page(emptyList(), false), cache = cache)
+
+    val section get() = when {
+        query.home -> "首页"
+        query.resources -> "资源库"
+        query.folderPicker -> "我的媒体库"
+        query.settings -> "设置"
+        query.favorites -> "收藏"
+        query.search != null -> "搜索"
+        else -> "媒体库"
+    }
+
+    internal fun load(next: Query, allowStale: Boolean = true): Library {
+        val read = cache.Read(allowStale)
+        val detail = next.detail?.let { atStage("加载媒体详情") { read.details(it) } }
         val content = when {
             next.settings || detail != null && !detail.series -> Page(emptyList(), false)
-            detail != null -> server.browse(next.copy(seriesId = detail.id))
-            else -> server.browse(next)
+            detail != null -> atStage("读取剧集列表") { read.browse(next.copy(seriesId = detail.id), limit = 50) }
+            else -> atStage("加载媒体列表") { read.browse(next, limit = if (next.seriesId == null) 30 else 50) }
         }
-        val resume = if (next.home) server.browse(Query(resume = true)).videos else emptyList()
-        return Library(server, images, next, content, detail, resume)
+        val resume = if (next.home && next.showResume) atStage("读取续播记录") {
+            read.browse(Query(resume = true), deferMiss = true).videos
+        } else emptyList()
+        return Library(server, images, next, content, detail, resume, cache, read.stale)
     }
 }
 
 // 旧播放停止、下一次查询进度和账号变更共用队列，跨 Activity 重建仍保持顺序。
 val requests = Executors.newSingleThreadExecutor()
 
-internal val http = OkHttpClient.Builder().followRedirects(false).build()
+internal const val TV_USER_AGENT = "CovePlayer-TV/0.1.0"
+
+@Volatile internal var lanHttpEnabled = false
 
 @Suppress("DEPRECATION_ERROR")
-private val transport = Transport { url, headers, body, delete ->
+internal val http = OkHttpClient.Builder()
+    .followRedirects(false)
+    .addNetworkInterceptor { chain ->
+        val url = chain.request().url()
+        if (!url.isHttps && (!lanHttpEnabled || !HttpsOrigin.isLanAddress(url.host()))) {
+            throw IOException("仅允许已开启的局域网 HTTP 连接")
+        }
+        chain.proceed(chain.request())
+    }
+    .addInterceptor { chain ->
+        val request = chain.request().newBuilder().header("User-Agent", TV_USER_AGENT).build()
+        chain.proceed(request)
+    }.build()
+
+private val api = http.newBuilder()
+    .connectTimeout(15, TimeUnit.SECONDS)
+    .readTimeout(15, TimeUnit.SECONDS)
+    .writeTimeout(15, TimeUnit.SECONDS)
+    .callTimeout(15, TimeUnit.SECONDS)
+    .build()
+
+@Suppress("DEPRECATION_ERROR")
+internal val transport = Transport { url, headers, body, delete ->
     val request = Request.Builder().url(url)
     headers.forEach { (key, value) -> request.header(key, value) }
     if (delete) request.delete()
     if (body != null) {
-        request.header("Content-Type", "application/json; charset=utf-8")
+        request.header("Content-Type", "application/json")
         // 两端共用 OkHttp 3 和 4 的兼容接口。
         @Suppress("DEPRECATION")
         request.post(RequestBody.create(null, body.toString()))
     }
-    http.newCall(request.build()).execute().use { response ->
+    api.newCall(request.build()).execute().use { response ->
         when (response.code()) {
-            401, 403 -> throw ServerError("认证失败，请检查账号和访问权限", response.code())
+            401, 403 -> throw ServerError("认证失败（HTTP ${response.code()}），请检查账号和访问权限", response.code())
             !in 200..299 -> throw ServerError("服务器请求失败（HTTP ${response.code()}）", response.code())
         }
         val content = response.body()?.string().orEmpty()
-        if (content.isBlank()) JSONObject() else JSONObject(content)
+        if (response.header("Content-Type").orEmpty().contains("text/html", true) ||
+            content.trimStart().startsWith('<')) {
+            throw ServerError("服务器返回网页，请检查媒体服务地址", html = true)
+        }
+        when {
+            content.isBlank() -> JSONObject()
+            url.contains("/MediaSegments") && content.trimStart().startsWith('[') ->
+                JSONObject().put("Items", org.json.JSONArray(content))
+            else -> JSONObject(content)
+        }
     }
 }
 
-fun Account.server() = Server(address, deviceId, transport).also { it.restore(this) }
+fun Account.server() = Server(address, deviceId, transport) { lanHttpEnabled }.also { it.restore(this) }
 
-fun connect(address: String, name: String, password: String): Server {
+private class StageFailure(message: String, cause: IOException) : IOException(message, cause)
+
+internal fun <T> atStage(stage: String, action: () -> T): T = try {
+    action()
+} catch (error: InterruptedIOException) {
+    throw StageFailure("${stage}超时，请重试", error)
+} catch (error: ServerError) {
+    throw ServerError("$stage · ${error.message}", error.status, error.html)
+} catch (error: IOException) {
+    throw StageFailure("$stage · ${failureMessage(error)}", error)
+} catch (error: JSONException) {
+    throw ServerError("$stage · 服务器响应格式异常")
+}
+
+internal fun discoverServers(): Map<String, String> {
+    val found = linkedMapOf<String, String>()
+    DatagramSocket().use { socket ->
+        socket.broadcast = true
+        val broadcast = InetAddress.getByName("255.255.255.255")
+        for (query in listOf("who is EmbyServer?", "Who is JellyfinServer?")) {
+            val bytes = query.toByteArray()
+            socket.send(DatagramPacket(bytes, bytes.size, broadcast, 7359))
+        }
+        val deadline = android.os.SystemClock.elapsedRealtime() + 1600
+        val bytes = ByteArray(4096)
+        while (found.size < 64) {
+            val remaining = deadline - android.os.SystemClock.elapsedRealtime()
+            if (remaining <= 0) break
+            socket.soTimeout = remaining.toInt()
+            val packet = DatagramPacket(bytes, bytes.size)
+            try {
+                socket.receive(packet)
+            } catch (_: SocketTimeoutException) {
+                break
+            }
+            // 同一端口可能收到其他设备的无关报文。
+            val result = try {
+                JSONObject(String(bytes, 0, packet.length, Charsets.UTF_8))
+            } catch (_: JSONException) {
+                continue
+            }
+            val address = (result.opt("Address") as? String)?.trim()?.trimEnd('/') ?: continue
+            val name = (result.opt("Name") as? String)?.trim() ?: continue
+            val uri = try { URI(address) } catch (_: URISyntaxException) { continue }
+            if (uri.scheme?.lowercase() !in listOf("https", "http") || uri.host == null ||
+                uri.userInfo != null || uri.query != null || uri.fragment != null) continue
+            found[address] = name.take(80).ifBlank { uri.host }
+        }
+    }
+    return found
+}
+
+fun connect(address: String, name: String, password: String,
+            deviceId: String = java.util.UUID.randomUUID().toString(), jellyfin: Boolean = false): Server {
     if (name.isBlank()) throw ServerError("请输入用户名")
-    val server = Server(address, java.util.UUID.randomUUID().toString(), transport)
-    server.signIn(name, password)
+    val server = Server(address, deviceId, transport) { lanHttpEnabled }
+    atStage("登录") { server.signIn(name, password, jellyfin) }
     return server
 }
 
-fun openLibrary(server: Server): Library {
-    val query = Query("首页", home = true)
-    val page = server.browse(query)
-    val images = http.newBuilder().addInterceptor { chain ->
-        val request = chain.request().newBuilder()
-        server.headers.forEach { (key, value) -> request.header(key, value) }
-        chain.proceed(request.build())
-    }.build()
-    return Library(server, images, query, page, resume = server.browse(Query(resume = true)).videos)
+internal fun openLibrary(context: android.content.Context, server: Server, query: Query): Library {
+    return Library(server, server.origin.resourceClient(server.headers), query, Page(emptyList(), false),
+        cache = MediaCache(context, server)).load(query)
 }
+
+// 图床、STRM 和 HLS 可能跳到外部 CDN。仅在当前连接同源时注入认证头。
+@Suppress("DEPRECATION_ERROR")
+internal fun HttpsOrigin.resourceClient(headers: Map<String, String>) = http.newBuilder()
+        .followRedirects(true)
+        .followSslRedirects(cleartext)
+        .addNetworkInterceptor { chain ->
+            val request = chain.request().newBuilder()
+            val url = chain.request().url().toString()
+            if (!allowsResource(url)) throw IOException("媒体地址超出允许的连接范围")
+            val sameOrigin = sameServer(url)
+            headers.forEach { (key, value) ->
+                if (sameOrigin) request.header(key, value) else request.removeHeader(key)
+            }
+            chain.proceed(request.build())
+        }.build()
 
 fun failureMessage(error: Throwable): String = when (error) {
     is ServerError -> error.message!!
     is java.security.GeneralSecurityException -> "账号密钥不可用，请重新登录"
     is SSLException -> "HTTPS 连接失败，请检查证书、系统时间和 TLS 支持"
-    is SocketTimeoutException -> "连接超时，请重试"
+    is StageFailure -> error.message!!
+    is InterruptedIOException -> "连接超时，请重试"
     is IOException -> "网络请求失败，请检查服务器地址和连接"
     is JSONException -> "服务器响应格式异常，请检查 Emby 或 Jellyfin 地址"
-    is URISyntaxException, is IllegalArgumentException -> "地址无效，请使用完整 HTTPS 地址"
+    is URISyntaxException, is IllegalArgumentException -> "地址无效，请填写完整地址和端口"
     else -> "操作失败（${error.javaClass.simpleName}）"
 }
