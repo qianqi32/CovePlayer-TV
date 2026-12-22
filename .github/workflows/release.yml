@@ -70,13 +70,13 @@ jobs:
         with:
           go-version-file: app-modern/mihomo/go.mod
           cache-dependency-path: app-modern/mihomo/go.sum
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4.0.4
         with:
           packages: platform-tools
       - name: 准备 Android 工具链与播放内核
         run: |
           set -euo pipefail
-          sdkmanager 'platforms;android-37' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          sdkmanager 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
           cd build/cove
           mdk=third_party/fvp/android
           mpv=build/media_kit_libs_android_video/v1.1.7
@@ -120,7 +120,7 @@ jobs:
         with:
           name: unsigned
           path: unsigned
-      - uses: android-actions/setup-android@v3
+      - uses: android-actions/setup-android@v4.0.4
         with:
           packages: build-tools;37.0.0
       - name: 核对包名、版本、架构与公开配置
