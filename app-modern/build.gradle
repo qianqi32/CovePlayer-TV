@@ -26,6 +26,13 @@ android {
             universalApk false
         }
     }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), '../app-lite/smb.pro', 'release.pro'
+        }
+    }
     buildFeatures { compose = true }
     sourceSets.debug.manifest.srcFile 'src/cast/AndroidManifest.xml'
     sourceSets.release.manifest.srcFile 'src/cast/AndroidManifest.xml'
@@ -35,6 +42,10 @@ android {
         kotlin.srcDir '../client/kotlin'
         assets.srcDir '../client/assets'
     }
+}
+
+androidComponents.onVariants(androidComponents.selector().withBuildType('release')) { variant ->
+    variant.packaging.jniLibs.useLegacyPackaging.set(true)
 }
 
 def shaderAssets = tasks.register('prepareShaderAssets', Sync) {
