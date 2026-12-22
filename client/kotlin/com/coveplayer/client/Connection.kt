@@ -53,13 +53,16 @@ class Library internal constructor(val server: Server, val images: OkHttpClient,
     internal fun folderPage() = Library(server, images, Query("我的媒体库", folderPicker = true),
         Page(emptyList(), false), cache = cache)
 
+    internal fun searchPage() = Library(server, images, Query("搜索", searchPage = true),
+        Page(emptyList(), false), cache = cache)
+
     val section get() = when {
         query.home -> "首页"
         query.resources -> "资源库"
         query.folderPicker -> "我的媒体库"
         query.settings -> "设置"
         query.favorites -> "收藏"
-        query.search != null -> "搜索"
+        query.search != null || query.searchPage -> "搜索"
         else -> "媒体库"
     }
 
@@ -67,7 +70,7 @@ class Library internal constructor(val server: Server, val images: OkHttpClient,
         val read = cache.Read(allowStale)
         val detail = next.detail?.let { atStage("加载媒体详情") { read.details(it) } }
         val content = when {
-            next.settings || detail != null && !detail.series -> Page(emptyList(), false)
+            next.settings || next.resources || next.folderPicker || next.searchPage || detail != null && !detail.series -> Page(emptyList(), false)
             detail != null -> atStage("读取剧集列表") { read.browse(next.copy(seriesId = detail.id), limit = 50) }
             else -> atStage("加载媒体列表") { read.browse(next, limit = if (next.seriesId == null) 30 else 50) }
         }
@@ -87,15 +90,31 @@ internal const val TV_USER_AGENT = "CovePlayer-TV/0.1.0"
 
 @Suppress("DEPRECATION_ERROR")
 internal val http = OkHttpClient.Builder()
+    .proxySelector(AppProxy.Selector())
+    .proxyAuthenticator { route, response ->
+        val auth = route?.let { NodeSubscription.authorization(it.proxy()) }
+        if (auth == null || response.request().header("Proxy-Authorization") != null) null
+        else response.request().newBuilder().header("Proxy-Authorization", auth).build()
+    }
     .followRedirects(false)
     .addNetworkInterceptor { chain ->
         val url = chain.request().url()
         if (!url.isHttps && (!lanHttpEnabled || !HttpsOrigin.isLanAddress(url.host()))) {
             throw IOException("仅允许已开启的局域网 HTTP 连接")
         }
-        chain.proceed(chain.request())
+        val target = url.uri()
+        RequestCooldown.check(target)
+        val response = chain.proceed(chain.request())
+        if (response.code() == 429) {
+            val retryAfter = response.header("Retry-After")
+            response.close()
+            throw RequestCooldown.limit(target, retryAfter)
+        }
+        if (response.isSuccessful) RequestCooldown.success(target)
+        response
     }
     .addInterceptor { chain ->
+        RequestCooldown.check(chain.request().url().uri())
         val request = chain.request().newBuilder().header("User-Agent", TV_USER_AGENT).build()
         chain.proceed(request)
     }.build()
@@ -107,37 +126,49 @@ private val api = http.newBuilder()
     .callTimeout(15, TimeUnit.SECONDS)
     .build()
 
+internal val transport = serverTransport { it.execute() }
+
 @Suppress("DEPRECATION_ERROR")
-internal val transport = Transport { url, headers, body, delete ->
-    val request = Request.Builder().url(url)
-    headers.forEach { (key, value) -> request.header(key, value) }
-    if (delete) request.delete()
-    if (body != null) {
-        request.header("Content-Type", "application/json")
-        // 两端共用 OkHttp 3 和 4 的兼容接口。
-        @Suppress("DEPRECATION")
-        request.post(RequestBody.create(null, body.toString()))
-    }
-    api.newCall(request.build()).execute().use { response ->
-        when (response.code()) {
-            401, 403 -> throw ServerError("认证失败（HTTP ${response.code()}），请检查账号和访问权限", response.code())
-            !in 200..299 -> throw ServerError("服务器请求失败（HTTP ${response.code()}）", response.code())
+private fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call) -> okhttp3.Response): Transport {
+    return Transport { url, headers, body, delete ->
+        val request = Request.Builder().url(url)
+        headers.forEach { (key, value) -> request.header(key, value) }
+        if (delete) request.delete()
+        if (body != null) {
+            request.header("Content-Type", "application/json")
+            // 两端共用 OkHttp 3 和 4 的兼容接口。
+            @Suppress("DEPRECATION")
+            request.post(RequestBody.create(null, body.toString()))
         }
-        val content = response.body()?.string().orEmpty()
-        if (response.header("Content-Type").orEmpty().contains("text/html", true) ||
-            content.trimStart().startsWith('<')) {
-            throw ServerError("服务器返回网页，请检查媒体服务地址", html = true)
+        val result = try {
+            execute(client.newCall(request.build()))
+        } catch (error: RateLimited) {
+            throw ServerError(error.message!!, 429)
         }
-        when {
-            content.isBlank() -> JSONObject()
-            url.contains("/MediaSegments") && content.trimStart().startsWith('[') ->
-                JSONObject().put("Items", org.json.JSONArray(content))
-            else -> JSONObject(content)
+        result.use { response ->
+            when (response.code()) {
+                401, 403 -> throw ServerError("认证失败（HTTP ${response.code()}），请检查账号和访问权限", response.code())
+                !in 200..299 -> throw ServerError("服务器请求失败（HTTP ${response.code()}）", response.code())
+            }
+            val content = response.body()?.string().orEmpty()
+            if (response.header("Content-Type").orEmpty().contains("text/html", true) ||
+                content.trimStart().startsWith('<')) {
+                throw ServerError("服务器返回网页，请检查媒体服务地址", html = true)
+            }
+            when {
+                content.isBlank() -> JSONObject()
+                content.trimStart().startsWith('[') -> JSONObject().put("Items", org.json.JSONArray(content))
+                else -> JSONObject(content)
+            }
         }
     }
 }
 
-fun Account.server() = Server(address, deviceId, transport) { lanHttpEnabled }.also { it.restore(this) }
+fun Account.server(requests: Transport = transport) =
+    Server(address, deviceId, requests) { lanHttpEnabled }.also { it.restore(this) }
+
+internal fun downloadTransport(attempt: OfflineDownloadAttempt) =
+    serverTransport(attempt.bind(api), attempt::execute)
 
 private class StageFailure(message: String, cause: IOException) : IOException(message, cause)
 
@@ -206,7 +237,8 @@ internal fun openLibrary(context: android.content.Context, server: Server, query
 
 // 图床、STRM 和 HLS 可能跳到外部 CDN。仅在当前连接同源时注入认证头。
 @Suppress("DEPRECATION_ERROR")
-internal fun HttpsOrigin.resourceClient(headers: Map<String, String>) = http.newBuilder()
+internal fun HttpsOrigin.resourceClient(headers: Map<String, String>, playback: Boolean = false) = http.newBuilder()
+        .proxySelector(AppProxy.Selector(endpoint, playback))
         .followRedirects(true)
         .followSslRedirects(cleartext)
         .addNetworkInterceptor { chain ->
@@ -224,7 +256,7 @@ fun failureMessage(error: Throwable): String = when (error) {
     is ServerError -> error.message!!
     is java.security.GeneralSecurityException -> "账号密钥不可用，请重新登录"
     is SSLException -> "HTTPS 连接失败，请检查证书、系统时间和 TLS 支持"
-    is StageFailure -> error.message!!
+    is StageFailure, is RateLimited -> error.message!!
     is InterruptedIOException -> "连接超时，请重试"
     is IOException -> "网络请求失败，请检查服务器地址和连接"
     is JSONException -> "服务器响应格式异常，请检查 Emby 或 Jellyfin 地址"

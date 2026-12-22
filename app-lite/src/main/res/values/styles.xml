@@ -1,14 +1,38 @@
 <resources>
-    <style name="Control">
+    <style name="TvInput">
         <item name="android:layout_width">match_parent</item>
         <item name="android:layout_height">wrap_content</item>
-        <item name="android:minHeight">48dp</item>
-        <item name="android:layout_marginTop">10dp</item>
-        <item name="android:padding">12dp</item>
-        <item name="android:background">@drawable/focus</item>
-        <item name="android:textColor">#FFFFFF</item>
-        <item name="android:textColorHint">#CAD4DD</item>
-        <item name="android:textSize">17sp</item>
+        <item name="android:minHeight">44dp</item>
+        <item name="android:layout_marginTop">8dp</item>
+        <item name="android:paddingLeft">14dp</item>
+        <item name="android:paddingRight">14dp</item>
+        <item name="android:paddingTop">10dp</item>
+        <item name="android:paddingBottom">10dp</item>
+        <item name="android:background">@drawable/bg_input</item>
+        <item name="android:textColor">#F2F5F8</item>
+        <item name="android:textColorHint">#727E8C</item>
+        <item name="android:textSize">15sp</item>
         <item name="android:singleLine">true</item>
     </style>
+
+    <style name="TvButton">
+        <item name="android:layout_width">match_parent</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:minHeight">42dp</item>
+        <item name="android:layout_marginTop">8dp</item>
+        <item name="android:paddingLeft">14dp</item>
+        <item name="android:paddingRight">14dp</item>
+        <item name="android:background">@drawable/bg_button</item>
+        <item name="android:textColor">@color/control_text</item>
+        <item name="android:textSize">14sp</item>
+        <item name="android:textStyle">bold</item>
+        <item name="android:singleLine">true</item>
+    </style>
+
+    <style name="TvPrimaryButton" parent="TvButton">
+        <item name="android:background">@drawable/bg_button_primary</item>
+        <item name="android:textColor">@color/primary_text</item>
+    </style>
+
+    <style name="Control" parent="TvButton" />
 </resources>

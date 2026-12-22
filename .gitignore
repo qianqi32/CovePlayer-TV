@@ -6,3 +6,13 @@ build/
 local.properties
 参考项目/
 /docs/
+cove_config.json
+/$tmp/
+*.apk
+*.apk.idsig
+*.jks
+*.keystore
+*.p12
+*.dpapi
+key.properties
+signing.properties

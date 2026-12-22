@@ -1,18 +1,23 @@
 package com.coveplayer.client
 
+import com.coveplayer.tv.R
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -79,12 +84,12 @@ internal fun Episodes(library: Library, item: Video, series: String, current: Vi
         focusEpisodes = true
     }
     Column(modifier.padding(top = 22.dp)) {
-        Row(Modifier.padding(horizontal = 44.dp).focusProperties {
+        Row(Modifier.padding(horizontal = TvDesign.SAFE_H.dp).focusProperties {
             if (episodes.isNotEmpty()) down = entry
-        }.focusGroup(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text("选集", Modifier.padding(end = 8.dp), color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-            Action("$label  ﹀", Modifier.focusRequester(picker).widthIn(max = 240.dp)) { dialog = "选择季" }
-            Action("${layouts[mode]}  ﹀") { dialog = "选集样式" }
+        }.focusGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("选集", Modifier.padding(end = 6.dp), color = TvColors.Text, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Action(label, Modifier.focusRequester(picker).widthIn(max = 220.dp), icon = R.drawable.ui_down) { dialog = "选择季" }
+            Action(layouts[mode], icon = R.drawable.ui_down) { dialog = "选集样式" }
             if (ranges.size > 1) Action(ranges.getOrNull(start / batch) ?: "选择区间") { dialog = "选择区间" }
             if (seasons?.isFailure == true) Action("季列表加载失败 · 重试") { retry++ }
         }
@@ -128,13 +133,13 @@ internal fun Episodes(library: Library, item: Video, series: String, current: Vi
                 }
             }
             if (preview != null) {
-                Text(preview.title, Modifier.padding(horizontal = 44.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold,
-                    color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                if (preview.overview.isNotBlank()) Text(preview.overview.trim(), Modifier.padding(horizontal = 44.dp, vertical = 5.dp),
-                    fontSize = 13.sp, lineHeight = 20.sp, color = Color(0xFFCBD3DC), maxLines = 3, overflow = TextOverflow.Ellipsis)
+                Text(preview.title, Modifier.padding(horizontal = TvDesign.SAFE_H.dp), fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    color = TvColors.Text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (preview.overview.isNotBlank()) Text(preview.overview.trim(), Modifier.padding(horizontal = TvDesign.SAFE_H.dp, vertical = 5.dp),
+                    fontSize = 13.sp, lineHeight = 20.sp, color = TvColors.TextSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         } else if (result == null) {
-            Text("正在读取剧集…", Modifier.padding(44.dp, 15.dp), color = Color.LightGray)
+            Text("正在读取剧集…", Modifier.padding(TvDesign.SAFE_H.dp, 15.dp), color = TvColors.TextSecondary)
         } else {
             val reason = result?.exceptionOrNull()?.let(::failureMessage) ?: "暂无剧集"
             Action("$reason · 重试", Modifier.padding(44.dp, 10.dp)) {
@@ -161,35 +166,132 @@ internal fun Episodes(library: Library, item: Video, series: String, current: Vi
 
 @Composable
 private fun EpisodeCard(video: Video, loader: ImageLoader, mode: Int, focused: Boolean, current: Boolean, modifier: Modifier) {
-    val shape = RoundedCornerShape(9.dp)
-    val size = when (mode) {
-        1 -> Modifier.size(294.dp, 112.dp)
-        2 -> Modifier.size(72.dp, 54.dp)
-        else -> Modifier.size(190.dp, 110.dp)
+    val shape = if (mode == 2) TvShapes.Sm else TvShapes.Md
+    val scale by animateFloatAsState(if (focused) TvDesign.FOCUS_SCALE_CARD else 1f, tween(TvDesign.ANIM_FOCUS_MS), label = "ep-scale")
+    val border by animateColorAsState(
+        when {
+            focused -> TvColors.OutlineFocused
+            current && mode != 0 -> Color.White.copy(alpha = 0.55f)
+            else -> Color.Transparent
+        },
+        tween(TvDesign.ANIM_FOCUS_MS),
+        label = "ep-border"
+    )
+    val bg = when {
+        focused && mode != 0 -> TvColors.SurfaceRaised
+        current && mode != 0 -> TvColors.SurfaceSelected
+        else -> TvColors.Surface
     }
+    val epTitle = if (mode == 2 && video.episodeNumber > 0) video.episodeNumber.toString() else video.title.substringAfter(" · ")
     val subtitle = buildList {
         if (current) add("当前")
-        if (video.played) add("已看")
         if (mode != 2 && video.durationMs > 0) add("${video.durationMs / 60000} 分钟")
     }.joinToString(" · ")
-    Box(modifier.then(size).highlight(focused).clip(shape).background(if (current) Color(0xFF205353) else Color(0xFF283340))) {
-        if (mode == 0) {
-            AsyncImage(video.poster, null, loader, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
-            Spacer(Modifier.fillMaxSize().background(Brush.verticalGradient(0.2f to Color.Transparent, 1f to Color(0xEE05090D))))
+
+    if (mode == 0) {
+        // CapyPlayer / SenPlayer 风格：无框 16:9 剧照 + 标题与时长写在图片下方
+        Column(modifier.width(196.dp)) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 9f)
+                    .scale(scale)
+                    .clip(shape)
+                    .background(TvColors.Surface)
+                    .border(if (focused) 2.dp else 0.dp, border, shape)
+            ) {
+                AsyncImage(video.poster, null, loader, Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                if (video.played) {
+                    Box(
+                        Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(18.dp)
+                            .clip(androidx.compose.foundation.shape.CircleShape)
+                            .background(TvColors.Success),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        TvIcon(R.drawable.detail_seen, Color.White, Modifier.size(12.dp), "已看")
+                    }
+                }
+                if (video.positionMs > 0 && video.durationMs > 0) {
+                    val progress = (video.positionMs.toFloat() / video.durationMs).coerceIn(0f, 1f)
+                    Box(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(horizontal = 7.dp, vertical = 6.dp)
+                            .height(3.dp)
+                            .clip(TvShapes.Pill)
+                            .background(TvColors.ProgressTrack)
+                    ) {
+                        Spacer(
+                            Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(progress)
+                                .clip(TvShapes.Pill)
+                                .background(Color.White)
+                        )
+                    }
+                }
+            }
+            Text(
+                epTitle,
+                Modifier.padding(top = 6.dp),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                fontWeight = if (focused || current) FontWeight.Bold else FontWeight.Medium,
+                color = if (focused || current) TvColors.Text else TvColors.TextSecondary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotEmpty()) {
+                Text(subtitle, color = TvColors.TextMuted, fontSize = 11.sp, lineHeight = 14.sp, maxLines = 1)
+            }
         }
-        Column(Modifier.align(if (mode == 2) Alignment.Center else Alignment.BottomStart).padding(if (mode == 2) 2.dp else 10.dp),
-            horizontalAlignment = if (mode == 2) Alignment.CenterHorizontally else Alignment.Start) {
-            val title = if (mode == 2 && video.episodeNumber > 0) video.episodeNumber.toString() else video.title.substringAfter(" · ")
-            Text(title, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, color = Color.White,
+        return
+    }
+
+    val size = if (mode == 1) Modifier.size(296.dp, 112.dp) else Modifier.size(72.dp, 54.dp)
+    Box(
+        modifier
+            .then(size)
+            .scale(scale)
+            .clip(shape)
+            .background(bg)
+            .border(if (focused) 2.dp else if (current) 1.dp else 0.75.dp, if (border == Color.Transparent) TvColors.OutlineSubtle else border, shape)
+    ) {
+        if (video.played) {
+            Box(
+                Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(16.dp)
+                    .clip(androidx.compose.foundation.shape.CircleShape)
+                    .background(TvColors.Success),
+                contentAlignment = Alignment.Center
+            ) {
+                TvIcon(R.drawable.detail_seen, Color.White, Modifier.size(12.dp), "已看")
+            }
+        }
+        Column(
+            Modifier
+                .align(if (mode == 2) Alignment.Center else Alignment.BottomStart)
+                .padding(if (mode == 2) 4.dp else 10.dp),
+            horizontalAlignment = if (mode == 2) Alignment.CenterHorizontally else Alignment.Start
+        ) {
+            Text(epTitle, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.Bold, color = TvColors.Text,
                 maxLines = 1, overflow = TextOverflow.Ellipsis)
             if (mode == 1 && video.overview.isNotBlank()) Text(video.overview.trim(), fontSize = 12.sp,
-                lineHeight = 17.sp, color = Color.LightGray, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            if (subtitle.isNotEmpty()) Text(subtitle, color = if (current) Color(0xFFACFFE4) else Color.White,
+                lineHeight = 17.sp, color = TvColors.TextSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (subtitle.isNotEmpty()) Text(subtitle, color = if (current) TvColors.Text else TvColors.TextSecondary,
                 fontSize = 11.sp, lineHeight = 15.sp, maxLines = 1)
         }
         if (video.positionMs > 0 && video.durationMs > 0) {
             val progress = (video.positionMs.toFloat() / video.durationMs).coerceIn(0f, 1f)
-            Spacer(Modifier.align(Alignment.BottomStart).fillMaxWidth(progress).height(3.dp).background(Color(0xFF8CF0D8)))
+            Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(3.dp).background(TvColors.ProgressTrack)) {
+                Spacer(Modifier.fillMaxHeight().fillMaxWidth(progress).background(Color.White))
+            }
         }
     }
 }

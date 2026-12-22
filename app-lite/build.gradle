@@ -7,8 +7,8 @@ android {
         applicationId = 'com.coveplayer.tv.lite'
         minSdk = 17
         targetSdk = 36
-        versionCode = 1
-        versionName = '0.1.0'
+        versionCode = (project.findProperty('tvVersionCode') ?: '1').toInteger()
+        versionName = project.findProperty('tvVersionName') ?: '0.1.0'
         manifestPlaceholders = [appLabel: 'CovePlayer TV Lite']
     }
     // API 17–20 使用单 dex，两种构建都裁剪未使用的播放器和界面代码。
@@ -22,8 +22,20 @@ android {
         manifest.srcFile '../client/AndroidManifest.xml'
         res.srcDir '../client/res'
         kotlin.srcDir '../client/kotlin'
+        assets.srcDir '../client/assets'
     }
 }
+
+// Lite 仅复用回环媒体转发，不引入现代版播放器依赖。
+def relaySource = layout.buildDirectory.dir('generated/relay')
+def relay = tasks.register('prepareMediaRelay', Sync) {
+    from(rootProject.file('app-modern/src/main/kotlin')) { include '**/MediaRelay.kt' }
+    into relaySource
+}
+android.sourceSets.main.kotlin.srcDir(relaySource.get().asFile)
+tasks.named('preBuild').configure { dependsOn relay }
+
+apply from: rootProject.file('gradle/services.gradle')
 
 dependencies {
     implementation project(':core')

@@ -3,6 +3,7 @@ package com.coveplayer.client
 import android.content.Context
 import android.content.SharedPreferences
 import android.graphics.Color
+import android.media.AudioFormat
 import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
@@ -25,7 +26,17 @@ internal fun createKernel(context: Context, name: String, stream: Stream, data: 
     if (name == EXO) return ExoKernel(context, stream, data, prefs, decoderPrefs)
     val buffer = if (name == "MPV") decoderPrefs.getInt("mpvCacheMiB", 32)
         else decoderPrefs.getInt("mdkBufferSeconds", 4) * 1000
-    return NativeKernel(context, name, stream, data, decoderPrefs.nativeDecoder(name) == "软件优先", buffer)
+    val passthrough = name == "MPV" && decoderPrefs.getBoolean("mpvAudioPassthrough", false)
+    // Android 12L 的 x86_64 / ARM 混合模拟器上，MDK 硬解纹理重绘会在原生层崩溃。
+    val mixedEmulator = android.os.Build.VERSION.SDK_INT == 32 &&
+        android.os.Build.SUPPORTED_64_BIT_ABIS.firstOrNull() == "x86_64" &&
+        "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS
+    val software = decoderPrefs.nativeDecoder(name) == "软件优先"
+    if (name == "MDK" && mixedEmulator && !software) {
+        android.widget.Toast.makeText(context, "此模拟器的 MDK 硬解渲染不兼容，本次使用软件解码", android.widget.Toast.LENGTH_LONG).show()
+    }
+    return NativeKernel(context, name, stream, data, software || name == "MDK" && mixedEmulator, buffer, passthrough,
+        decoderPrefs.getString("mpvShader", "关闭") ?: "关闭", decoderPrefs.getString("assOverride", "原样") ?: "原样", decoderPrefs.getString("mpvOptions", "").orEmpty())
 }
 
 internal object NativeBridge {
@@ -36,22 +47,34 @@ internal object NativeBridge {
     }
 
     external fun open(useMpv: Boolean, surface: Surface, width: Int, height: Int, source: String,
-                      position: Long, play: Boolean, software: Boolean, buffer: Int): Long
+                      position: Long, play: Boolean, software: Boolean, buffer: Int,
+                      configDir: String, cacheDir: String, passthrough: String, shaders: String, options: String): Long
     external fun videoInfo(handle: Long): String
     external fun close(handle: Long)
     external fun poll(handle: Long, result: LongArray)
     external fun play(handle: Long, play: Boolean)
     external fun seek(handle: Long, position: Long): Boolean
+    external fun stepFrame(handle: Long, backward: Boolean): Boolean
     external fun configure(handle: Long, speed: Float, aspect: Int, scale: Float, margin: Int, color: Int)
     external fun tracks(handle: Long, audio: Boolean): Array<String>
+    external fun details(handle: Long): String
+    external fun setDelay(handle: Long, audio: Boolean, delayMs: Long)
+    external fun resize(handle: Long, width: Int, height: Int)
+    external fun subtitleOption(handle: Long, index: Int, mode: String): Boolean
     external fun select(handle: Long, audio: Boolean, index: Int): Boolean
 }
 
 @Suppress("DEPRECATION")
 private class NativeKernel(context: Context, name: String, private val stream: Stream,
-                           private val data: DataSource.Factory, private val software: Boolean, private val buffer: Int) :
+                           private val data: DataSource.Factory, private val software: Boolean, private val buffer: Int,
+                           private val passthroughRequested: Boolean, private val shader: String, private var assMode: String, private val options: String) :
     PlaybackKernel(name), SurfaceHolder.Callback {
     override val view = SurfaceView(context)
+    override val videoSurfaceView get() = view
+    override var frameRate = 0f
+        private set
+    override var videoHeight = 0
+        private set
     override var currentPosition = 0L
     override var duration = 0L
     override var videoTags = emptyList<String>()
@@ -59,12 +82,32 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     override var playbackState = Player.STATE_IDLE
     override var playWhenReady = false
     override val isCurrentMediaItemSeekable get() = duration > 0 && playbackState == Player.STATE_READY
+    override val supportsAudioDelay get() = name == "MPV" && passthroughCodecs.isEmpty()
+    override val supportsEmbeddedSubtitleDelay = name == "MPV"
+    override val canStepFrame get() = name == "MPV" && isCurrentMediaItemSeekable && activeSurface != null && videoHeight > 0
+    @Volatile override var audioDelayMs = 0L
+        private set
+    @Volatile override var embeddedSubtitleDelayMs = 0L
+        private set
+    @Volatile private var runtimeDetails = ""
+    private var lastFrame = 0L
+    private var frozenSince = 0L
+    private var pollCount = 0
+    private var activeSurface: Surface? = null
     private val audio = context.applicationContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var passthroughCodecs = supportedPassthroughCodecs()
+    private val audioDeviceCallback = if (android.os.Build.VERSION.SDK_INT >= 23) {
+        object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) = updateAudioOutput()
+            override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) = updateAudioOutput()
+        }
+    } else null
     private val focus = AudioManager.OnAudioFocusChangeListener { if (it < 0 && playWhenReady) setPlaying(false) }
     private val thread = HandlerThread("Cove-$name").apply { start() }
     private val worker = Handler(thread.looper)
     private val main = Handler(Looper.getMainLooper())
     private val available = mutableMapOf<Int, List<AudioSubtitleTrack>>()
+    private val selectedTracks = mutableMapOf<Int, Int>()
     private var generation = 0
     private var applyStyle: (Long) -> Unit = {}
     private var pendingSeek: Long? = null
@@ -74,7 +117,35 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     private var handle = 0L
     private var relay: MediaRelay? = null
 
+    private fun supportedPassthroughCodecs(): String {
+        if (!passthroughRequested || android.os.Build.VERSION.SDK_INT < 24) return ""
+        val supported = audio.mediaAudioOutputs().asSequence()
+            .filter { it.digitalAudioOutput() }
+            .flatMap { it.encodings.asSequence() }
+            .toSet()
+        return buildList {
+            if (AudioFormat.ENCODING_AC3 in supported) add("ac3")
+            if (AudioFormat.ENCODING_E_AC3 in supported || AudioFormat.ENCODING_E_AC3_JOC in supported) add("eac3")
+            if (AudioFormat.ENCODING_DTS_HD in supported) add("dts-hd")
+            else if (AudioFormat.ENCODING_DTS in supported) add("dts")
+            if (AudioFormat.ENCODING_DOLBY_TRUEHD in supported) add("truehd")
+        }.joinToString(",")
+    }
+
+    private fun updateAudioOutput() {
+        val codecs = supportedPassthroughCodecs()
+        if (codecs != passthroughCodecs) {
+            passthroughCodecs = codecs
+            if (activeSurface != null && playbackState != Player.STATE_ENDED) {
+                val bounds = view.holder.surfaceFrame
+                if (bounds.width() > 0 && bounds.height() > 0) openSurface(view.holder.surface, bounds.width(), bounds.height())
+            }
+        }
+        changed()
+    }
+
     override fun start(position: Long, play: Boolean) {
+        if (android.os.Build.VERSION.SDK_INT >= 23) audioDeviceCallback?.let { audio.registerAudioDeviceCallback(it, null) }
         currentPosition = position
         playbackState = Player.STATE_BUFFERING
         setPlaying(play)
@@ -85,26 +156,47 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
-        stopSurface()
-        val owner = generation
         val surface = holder.surface
+        if (activeSurface === surface && handle != 0L) {
+            worker.post { if (handle != 0L) NativeBridge.resize(handle, width, height) }
+            return
+        }
+        openSurface(surface, width, height)
+    }
+
+    private fun openSurface(surface: Surface, width: Int, height: Int) {
+        stopSurface()
+        activeSurface = surface
+        val owner = generation
         pendingSeek = null
         val position = currentPosition
         val play = playWhenReady
+        val codecs = passthroughCodecs
         val style = applyStyle
+        val aDelay = if (codecs.isEmpty()) audioDelayMs else 0
+        val sDelay = embeddedSubtitleDelayMs
         playbackState = Player.STATE_BUFFERING
         changed()
         lastReady = SystemClock.elapsedRealtime()
         worker.post {
             try {
+                val (configDir, cacheDir) = if (name == "MPV") prepareMpvDirs(view.context) else "" to ""
                 val file = MediaRelay(data, stream.url)
                 relay = file
-                handle = NativeBridge.open(name == "MPV", surface, width, height, file.url, position, play, software, buffer)
-                if (handle != 0L) style(handle)
+                handle = NativeBridge.open(name == "MPV", surface, width, height, file.url, position, play, software, buffer,
+                    configDir, cacheDir, codecs, if (name == "MPV") shaderPaths() else "", options)
+                if (handle != 0L) {
+                    style(handle)
+                    if (aDelay != 0L) NativeBridge.setDelay(handle, true, aDelay)
+                    if (sDelay != 0L) NativeBridge.setDelay(handle, false, sDelay)
+                }
                 val opened = handle != 0L
                 main.post {
                     if (owner == generation) {
-                        if (opened) poll(true) else failed("无法启动解码器")
+                        if (opened) {
+                            if (name == "MPV") assOverride(assMode)
+                            poll(true)
+                        } else failed("无法启动解码器")
                     }
                 }
             } catch (_: LinkageError) {
@@ -117,23 +209,31 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     private fun poll(initial: Boolean) {
         val owner = generation
+        val preferredTracks = if (initial) selectedTracks.toMap() else emptyMap()
         worker.post {
-            val result = LongArray(4)
+            val result = LongArray(5)
             NativeBridge.poll(handle, result)
             val ready = result[0] == 1L
+            if (ready && (initial || pollCount++ % 5 == 0)) {
+                runtimeDetails = NativeBridge.details(handle)
+            }
             val tags = if (initial && ready) NativeBridge.videoInfo(handle).split('|').filter { it.isNotBlank() }
                 else emptyList()
             val tracks = if (initial && ready) listOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_TEXT).associateWith { type ->
                 val audioTrack = type == C.TRACK_TYPE_AUDIO
-                val labels = NativeBridge.tracks(handle, audioTrack).toList().chunked(2)
-                val selected = if (audioTrack && labels.isNotEmpty()) 0 else -1
+                val labels = NativeBridge.tracks(handle, audioTrack).toList().chunked(3)
+                val selected = preferredTracks[type]?.takeIf { it in labels.indices || !audioTrack && it == -1 }
+                    ?: if (audioTrack && labels.isNotEmpty()) 0 else -1
                 if (labels.isNotEmpty() && !NativeBridge.select(handle, audioTrack, selected)) {
                     main.post { if (owner == generation) failed("无法初始化轨道") }
                     return@post
                 }
-                labels.mapIndexed { index, (language, codec) ->
-                    AudioSubtitleTrack(listOf(language, codec).filter { it.isNotBlank() }.joinToString(" · "),
-                        language.ifBlank { null }, index == selected)
+                labels.mapIndexed { index, parts ->
+                    val language = parts.getOrNull(0).orEmpty()
+                    val title = parts.getOrNull(1).orEmpty()
+                    val codec = parts.getOrNull(2).orEmpty()
+                    val text = listOf(title, language, codec).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+                    AudioSubtitleTrack(text, language.ifBlank { null }, index == selected)
                 }
             } else emptyMap()
             main.post update@{
@@ -151,10 +251,20 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         lastReady = now
                         playbackState = Player.STATE_READY
                         duration = result[2]
+                        // 有视频轨道且时钟推进时，从首帧开始监测，包括帧计数始终为零的情况。
+                        if (!initial && before == Player.STATE_READY && playWhenReady && pendingSeek == null &&
+                            result[1] - currentPosition in 1..4000 && videoHeight > 0 && result[4] == lastFrame) {
+                            if (frozenSince == 0L) frozenSince = now
+                            if (now - frozenSince >= 10000) return@update failed("视频帧停滞超过 10 秒")
+                        } else frozenSince = 0L
+                        lastFrame = result[4]
                         currentPosition = pendingSeek ?: result[1].coerceAtLeast(0)
                         bufferedPosition = currentPosition + result[3].coerceAtLeast(0)
                         if (initial) {
                             videoTags = tags
+                            frameRate = tags.firstOrNull { it.endsWith(" FPS") }
+                                ?.substringBefore(" FPS")?.toFloatOrNull() ?: 0f
+                            videoHeight = tags.firstOrNull { it.endsWith('P') }?.dropLast(1)?.toIntOrNull() ?: 0
                             available.putAll(tracks)
                             tracksReady()
                         }
@@ -165,13 +275,14 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         playbackState = Player.STATE_BUFFERING
                     }
                 }
-                if (before != playbackState) changed()
+                if (before != playbackState || initial && ready) changed()
                 main.postDelayed({ if (owner == generation) poll(initial && !ready) }, 200)
             }
         }
     }
 
     override fun setPlaying(play: Boolean) {
+        if (!play) frozenSince = 0L
         playWhenReady = play && audio.requestAudioFocus(focus, AudioManager.STREAM_MUSIC,
             AudioManager.AUDIOFOCUS_GAIN) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         if (!play) audio.abandonAudioFocus(focus)
@@ -182,7 +293,19 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         changed()
     }
 
+    override fun stepFrame(backward: Boolean) {
+        if (!canStepFrame) return
+        val owner = generation
+        worker.post {
+            if (handle == 0L || !NativeBridge.stepFrame(handle, backward)) main.post {
+                if (owner == generation) android.widget.Toast.makeText(view.context, "无法逐帧播放",
+                    android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     override fun seekTo(position: Long) {
+        frozenSince = 0L
         currentPosition = position
         if (playbackState != Player.STATE_READY) {
             pendingSeek = position
@@ -213,46 +336,168 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun tracks(type: Int) = available[type].orEmpty()
 
+    override fun secondary(index: Int) = updateSubtitle(index, "")
+    override fun assOverride(mode: String) {
+        assMode = mode
+        updateSubtitle(-1, when (mode) { "仅缩放" -> "scale"; "强制覆盖" -> "force"; "剥离特效" -> "strip"; else -> "no" })
+    }
+    private fun updateSubtitle(index: Int, mode: String) {
+        val owner = generation
+        worker.post {
+            if (handle != 0L && !NativeBridge.subtitleOption(handle, index, mode)) main.post {
+                if (generation == owner) android.widget.Toast.makeText(view.context, "当前 MPV 不支持该字幕设置", android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun select(type: Int, index: Int) {
         val tracks = tracks(type)
-        if (tracks.isEmpty() || index >= tracks.size) return
+        if (tracks.isEmpty() || index >= tracks.size || index < if (type == C.TRACK_TYPE_AUDIO) 0 else -1) return
+        selectedTracks[type] = index
         available[type] = tracks.mapIndexed { i, track -> track.copy(selected = i == index) }
         val owner = generation
         worker.post {
-            if (!NativeBridge.select(handle, type == C.TRACK_TYPE_AUDIO, index)) {
+            if (handle != 0L && !NativeBridge.select(handle, type == C.TRACK_TYPE_AUDIO, index)) {
                 main.post { if (owner == generation) failed("切换轨道失败") }
             }
         }
     }
 
+    override fun setAudioDelay(delayMs: Long) {
+        if (!supportsAudioDelay) return
+        audioDelayMs = delayMs
+        worker.post { if (handle != 0L) NativeBridge.setDelay(handle, true, delayMs) }
+    }
+
+    override fun setEmbeddedSubtitleDelay(delayMs: Long) {
+        if (!supportsEmbeddedSubtitleDelay) return
+        embeddedSubtitleDelayMs = delayMs
+        worker.post { if (handle != 0L) NativeBridge.setDelay(handle, false, delayMs) }
+    }
+
+    override fun osdInfo() = runtimeDetails.lineSequence().filter { line ->
+        line.startsWith("视频") || line.startsWith("音频") || line.startsWith("解码后色彩")
+    }.take(6).joinToString("\n").ifBlank { super.osdInfo() }.let { "媒体与解码信息\n$it" }
+
     override fun details() = buildString {
+        appendLine("音频输出   ${audioOutputStatus()}")
+        appendLine("隧道播放   关闭")
+        if (name == "MDK") appendLine("音频直通   未接入 · 普通解码")
         appendLine("视频解码偏好   ${if (software) "软件优先" else "硬件优先"}")
-        tracks(C.TRACK_TYPE_AUDIO).find { it.selected }?.let { appendLine("音频   ${it.label}") }
+        if (runtimeDetails.isNotBlank()) append(runtimeDetails)
+        else tracks(C.TRACK_TYPE_AUDIO).find { it.selected }?.let { appendLine("音频   ${it.label}") }
+    }
+
+    private fun audioOutputStatus(): String {
+        return describeAudioOutput(audio)
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
-        stopSurface()
+        stopSurface(sync = true)
         if (playbackState != Player.STATE_ENDED) {
             playbackState = Player.STATE_BUFFERING
             changed()
         }
     }
 
-    private fun stopSurface() {
-        generation++
-        available.clear()
-        worker.post {
-            relay?.close()
-            relay = null
-            if (handle != 0L) NativeBridge.close(handle)
-            handle = 0L
+    private fun shaderPaths(): String {
+        if (shader == "关闭") return ""
+        val size = if (shader.endsWith("画质")) "VL" else "M"
+        val files = when (shader) {
+            "FSR 1.0" -> listOf("FSR")
+            "自适应锐化" -> listOf("adaptive-sharpen")
+            else -> buildList {
+                add("Anime4K_Clamp_Highlights")
+                when (shader.substringBefore(" ·")) {
+                    "Anime4K A" -> add("Anime4K_Restore_CNN_$size")
+                    "Anime4K B" -> add("Anime4K_Restore_CNN_Soft_$size")
+                }
+                add(if (shader.startsWith("Anime4K C")) "Anime4K_Upscale_Denoise_CNN_x2_$size" else "Anime4K_Upscale_CNN_x2_$size")
+            }
+        }
+        val dir = java.io.File(view.context.cacheDir, "glsl").apply { mkdirs() }
+        return files.joinToString(":") { file ->
+            val dest = java.io.File(dir, "$file.glsl")
+            view.context.assets.open("shaders/${dest.name}").use { src -> dest.outputStream().use { src.copyTo(it) } }
+            dest.absolutePath
         }
     }
 
-    override fun release() {
+    private fun prepareMpvDirs(context: Context): Pair<String, String> = runCatching {
+        val base = context.applicationContext.cacheDir
+        val configDir = java.io.File(base, "mpv").apply { mkdirs() }
+        val shaderDir = java.io.File(base, "mpv-shaders").apply { mkdirs() }
+        val fontCacheDir = java.io.File(base, "mpv-fontcache").apply { mkdirs() }
+        val uploadedFonts = java.io.File(context.applicationContext.filesDir, "subtitle-fonts")
+        val fontsConf = java.io.File(configDir, "fonts.conf")
+        if (!fontsConf.exists() || !fontsConf.readText().contains(uploadedFonts.absolutePath)) {
+            fontsConf.writeText(
+                """<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+    <dir>/system/fonts/</dir>
+    <dir>/product/fonts/</dir>
+    <dir>/system/product/fonts/</dir>
+    <dir>${uploadedFonts.absolutePath}</dir>
+    <cachedir>${fontCacheDir.absolutePath}</cachedir>
+    <alias>
+        <family>sans-serif</family>
+        <prefer>
+            <family>Roboto</family>
+            <family>Noto Sans CJK SC</family>
+            <family>Noto Sans</family>
+        </prefer>
+    </alias>
+</fontconfig>
+"""
+            )
+        }
+        configDir.absolutePath to shaderDir.absolutePath
+    }.getOrDefault("" to "")
+
+    private fun stopSurface(sync: Boolean = false) {
+        generation++
+        activeSurface = null
+        runtimeDetails = ""
+        pollCount = 0
+        available.clear()
+        if (sync) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val posted = worker.post {
+                try {
+                    relay?.close()
+                    relay = null
+                    if (handle != 0L) NativeBridge.close(handle)
+                    handle = 0L
+                } finally {
+                    latch.countDown()
+                }
+            }
+            if (posted) {
+                try {
+                    latch.await(1500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+        } else {
+            worker.post {
+                relay?.close()
+                relay = null
+                if (handle != 0L) NativeBridge.close(handle)
+                handle = 0L
+            }
+        }
+    }
+
+    override fun release() = releaseThen {}
+
+    override fun releaseThen(done: () -> Unit) {
         view.holder.removeCallback(this)
+        if (android.os.Build.VERSION.SDK_INT >= 23) audioDeviceCallback?.let { audio.unregisterAudioDeviceCallback(it) }
         audio.abandonAudioFocus(focus)
         stopSurface()
+        worker.post { main.post { done() } }
         thread.quitSafely()
     }
 }

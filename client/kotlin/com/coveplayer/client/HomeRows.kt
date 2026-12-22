@@ -1,28 +1,42 @@
 package com.coveplayer.client
 
 import android.content.SharedPreferences
+import com.coveplayer.core.Folder
 import com.coveplayer.core.Query
 import com.coveplayer.core.Video
 
 internal enum class Section(val title: String, val wide: Boolean = false) {
-    Navigation("导航"), Feature("推荐"), Resume("继续观看", true), Next("下一集", true), Libraries("我的媒体库"),
+    Navigation("导航"), Feature("推荐"), Resume("继续观看", true), Next("下一集", true),
+    Libraries("我的媒体库"), LibraryShelves("各媒体库最新"),
     Movies("最新电影"), Series("最新剧集"), Episodes("最新单集", true), Favorites("我的收藏"),
     Playlists("播放列表"), Collections("合集"), More("更多");
 
     val height get() = when {
-        wide -> 200
-        this == Libraries || this == More -> 110
-        else -> 260
+        wide -> 228
+        this == Libraries -> 204
+        this == More -> 110
+        else -> 292
     }
+}
+
+// 对齐原版 CovePlayer 首页按真实媒体库类型过滤内容，跳过音乐/书籍/照片/直播。
+internal fun folderItemTypes(collectionType: String): String? = when (collectionType.lowercase()) {
+    "music", "books", "audiobooks", "photos", "livetv" -> null
+    "movies" -> "Movie"
+    "tvshows" -> "Series"
+    "boxsets" -> "BoxSet"
+    "playlists" -> "Playlist"
+    else -> "Movie,Series"
 }
 
 internal class HomeRows(private val prefs: SharedPreferences) {
     private val defaults = Section.entries.filter { it.ordinal in Section.Resume.ordinal until Section.More.ordinal }
+    private fun defaultVisible(row: Section) = row !in setOf(Section.Movies, Section.Series, Section.Episodes)
     val order: List<Section> get() {
         val saved = prefs.getString("rowOrder", "").orEmpty().split(',')
         return (saved.mapNotNull { id -> defaults.find { it.name == id } } + defaults).distinct()
     }
-    fun visible(row: Section) = prefs.getBoolean("row-${row.name}", true)
+    fun visible(row: Section) = prefs.getBoolean("row-${row.name}", defaultVisible(row))
 
     fun edit(choose: (String, List<Pair<String, () -> Unit>>) -> Unit) {
         val rows = order
@@ -45,6 +59,13 @@ internal class HomeRows(private val prefs: SharedPreferences) {
                 choose(row.title, actions)
             }
         })
+    }
+
+    fun loadFolder(folder: Folder, library: Library, read: MediaCache.Read = library.cache.Read()): List<Video> {
+        val types = folderItemTypes(folder.collectionType) ?: return emptyList()
+        val query = Query(title = folder.name, folder = folder.id, type = types,
+            sort = "DateCreated", descending = true, home = true)
+        return read.browse(query, limit = 16).videos
     }
 
     fun load(row: Section, library: Library, read: MediaCache.Read = library.cache.Read()): List<Video> {

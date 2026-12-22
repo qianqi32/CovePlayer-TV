@@ -56,7 +56,7 @@ internal class TraktAccount(private val prefs: SharedPreferences, private val cl
             .put("expires", expires).put("secret", secret).toString()
         val encrypted = Build.VERSION.SDK_INT >= 23
         val value = if (encrypted) TokenKey.encrypt("trakt-$clientId", data) else data
-        if (!prefs.edit().putString("traktAccount", value).putBoolean("traktEncrypted", encrypted).commit()) {
+        if (!prefs.edit().putString("traktClientId", clientId).putString("traktAccount", value).putBoolean("traktEncrypted", encrypted).commit()) {
             throw ServerError("保存 Trakt 账号失败，请检查存储空间")
         }
         return token

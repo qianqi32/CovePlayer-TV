@@ -1,11 +1,31 @@
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent" android:layout_height="214dp" android:layout_margin="6dp"
-    android:padding="5dp" android:background="@drawable/focus" android:focusable="true"
-    android:orientation="vertical">
-    <ImageView android:id="@+id/poster" android:layout_width="match_parent" android:layout_height="0dp"
-        android:layout_weight="1" android:scaleType="centerCrop" />
-    <View android:id="@+id/watched" android:layout_width="match_parent" android:layout_height="3dp"
-        android:background="#81E5D2" />
+    android:focusable="true" android:orientation="vertical">
+    <FrameLayout android:id="@+id/posterFrame" android:layout_width="match_parent"
+        android:layout_height="0dp" android:layout_weight="1" android:padding="2dp">
+        <TextView android:id="@+id/placeholderTitle" android:layout_width="match_parent"
+            android:layout_height="match_parent" android:gravity="center" android:padding="10dp"
+            android:maxLines="2" android:ellipsize="end" android:textColor="#6E6E76" android:textSize="12sp"
+            android:visibility="gone" />
+        <ImageView android:id="@+id/poster" android:layout_width="match_parent" android:layout_height="match_parent"
+            android:scaleType="centerCrop" />
+        <TextView android:id="@+id/badge" android:layout_width="18dp" android:layout_height="18dp"
+            android:layout_gravity="top|right" android:layout_margin="5dp"
+            android:gravity="center" android:textColor="#FFFFFF" android:textSize="10sp"
+            android:textStyle="bold" android:visibility="gone" />
+        <TextView android:id="@+id/episodeBadge" android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_gravity="bottom|right" android:layout_marginRight="6dp" android:layout_marginBottom="6dp"
+            android:paddingLeft="5dp" android:paddingRight="5dp" android:paddingTop="1dp" android:paddingBottom="1dp"
+            android:textColor="#FFFFFF" android:textSize="10sp" android:textStyle="bold"
+            android:visibility="gone" />
+        <FrameLayout android:id="@+id/watchedTrack" android:layout_width="match_parent" android:layout_height="3dp"
+            android:layout_gravity="bottom" android:layout_marginLeft="6dp" android:layout_marginRight="6dp"
+            android:layout_marginBottom="5dp" android:background="#38FFFFFF" android:visibility="gone">
+            <View android:id="@+id/watched" android:layout_width="match_parent" android:layout_height="match_parent"
+                android:background="#FFFFFF" />
+        </FrameLayout>
+    </FrameLayout>
     <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
-        android:padding="3dp" android:lines="2" android:ellipsize="end" android:textSize="14sp" android:textColor="#FFFFFF" />
+        android:paddingLeft="2dp" android:paddingRight="2dp" android:paddingTop="6dp" android:paddingBottom="2dp"
+        android:maxLines="1" android:ellipsize="end" android:textSize="12sp" android:textColor="#A1A1AA" />
 </LinearLayout>

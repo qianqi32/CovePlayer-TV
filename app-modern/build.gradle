@@ -9,22 +9,53 @@ android {
         applicationId = 'com.coveplayer.tv'
         minSdk = 23
         targetSdk = 36
-        versionCode = 1
-        versionName = '0.1.0'
+        versionCode = (project.findProperty('tvVersionCode') ?: '1').toInteger()
+        versionName = project.findProperty('tvVersionName') ?: '0.1.0'
         manifestPlaceholders = [appLabel: 'CovePlayer TV']
     }
+    def targets = ['arm64-v8a', 'armeabi-v7a', 'x86_64', 'x86']
+    def selected = project.findProperty('tvAbi')
+    if (selected) {
+        if (!(selected in targets)) throw new GradleException("不支持的 tvAbi: $selected")
+        defaultConfig.ndk.abiFilters.add(selected)
+    } else if (!project.hasProperty('tvUniversal')) {
+        splits.abi {
+            enable true
+            reset()
+            include(*targets)
+            universalApk false
+        }
+    }
     buildFeatures { compose = true }
+    sourceSets.debug.manifest.srcFile 'src/cast/AndroidManifest.xml'
+    sourceSets.release.manifest.srcFile 'src/cast/AndroidManifest.xml'
     sourceSets.main {
         manifest.srcFile '../client/AndroidManifest.xml'
         res.srcDir '../client/res'
         kotlin.srcDir '../client/kotlin'
+        assets.srcDir '../client/assets'
     }
 }
 
+def shaderAssets = tasks.register('prepareShaderAssets', Sync) {
+    from(new File(rootProject.file(project.findProperty('coveSource') ?: '../CovePlayer'), 'assets/shaders')) {
+        include 'Anime4K_Clamp*', 'Anime4K_Restore*', 'Anime4K_Upscale_CNN*', 'Anime4K_Upscale_Denoise*', 'adaptive-sharpen.glsl', 'LICENSE', 'NOTICE.md'
+        into 'shaders'
+    }
+    into layout.buildDirectory.dir('generated/shaderAssets')
+}
+android.sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/shaderAssets').get().asFile)
+tasks.named('preBuild').configure { dependsOn shaderAssets }
+
 apply from: 'kernels.gradle'
+apply from: 'mihomo.gradle'
+
+apply from: rootProject.file('gradle/services.gradle')
 
 dependencies {
     implementation project(':core')
+    implementation 'com.google.android.gms:play-services-cast-framework:22.3.1'
+    implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
     implementation 'org.slf4j:slf4j-nop:1.7.36'
     implementation 'com.google.zxing:core:3.3.3'

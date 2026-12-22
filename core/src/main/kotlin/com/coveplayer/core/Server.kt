@@ -17,9 +17,13 @@ class ServerError(message: String, val status: Int? = null, val html: Boolean = 
 
 class Account(val address: String, val deviceId: String, val userId: String, val name: String,
               val token: String, val jellyfin: Boolean, val serverId: String = "",
-              val serverName: String = "", val avatarTag: String? = null) {
+              val serverName: String = "", val avatarTag: String? = null,
+              val originAddress: String = "") {
     val displayName get() = serverName.ifBlank { URI(address).host }
+    val rootAddress get() = originAddress.ifBlank { address }
 }
+
+data class DomainRoute(val name: String, val url: String)
 
 data class Video(val id: String, val title: String, val poster: String, val series: Boolean,
             val favorite: Boolean, val positionMs: Long, val sources: List<Version>,
@@ -29,9 +33,17 @@ data class Video(val id: String, val title: String, val poster: String, val seri
             val seriesName: String = "", val seasonNumber: Int = 0, val episodeNumber: Int = 0,
             val canDownload: Boolean = true, val tvdbId: Int = 0, val tmdbId: Int = 0,
             val logo: String? = null, val year: String = "", val genres: String = "",
-            val communityRating: Double? = null, val premiereDate: String = "", val kind: String = "")
+            val communityRating: Double? = null, val premiereDate: String = "", val kind: String = "",
+            val trickplay: Map<String, List<TrickplayTile>> = emptyMap(),
+            val episodeCount: Int = 0, val officialRating: String = "", val imdbId: String = "",
+            val lastPlayed: String = "")
+data class TrickplayTile(val width: Int, val height: Int, val columns: Int, val rows: Int,
+                         val count: Int, val intervalMs: Int) {
+    val valid get() = width in 1..1280 && height in 1..720 && columns in 1..64 && rows in 1..64 &&
+        width * columns <= 8192 && height * rows <= 8192 && count in 1..200_000 && intervalMs > 0
+}
 data class Person(val id: String, val name: String, val role: String = "", val bio: String = "",
-             val photo: String? = null) {
+             val photo: String? = null, val tmdbId: Int = 0) {
     override fun toString() = if (role.isBlank()) name else "$name  ·  $role"
 }
 data class Chapter(val name: String, val startMs: Long, val marker: String)
@@ -39,7 +51,7 @@ class MediaSegment(val intro: Boolean, val startMs: Long, val endMs: Long)
 data class Track(val index: Int, val label: String)
 data class Version(val id: String, val name: String, val audio: List<Track>, val subtitles: List<Track>,
               val format: String = "")
-data class Folder(val id: String, val name: String)
+data class Folder(val id: String, val name: String, val collectionType: String = "", val image: String? = null)
 data class Query(val title: String = "最近添加", val search: String? = null,
             val favorites: Boolean = false, val seriesId: String? = null, val offset: Int = 0,
             val folder: String? = null, val season: String? = null, val resume: Boolean = false,
@@ -49,19 +61,67 @@ data class Query(val title: String = "最近添加", val search: String? = null,
             val similar: String? = null, val genre: String? = null, val year: String? = null,
             val person: String? = null, val showResume: Boolean = true, val airDate: String? = null,
             val nextUp: Boolean = false, val playlist: String? = null,
-            val resources: Boolean = false, val folderPicker: Boolean = false)
+            val resources: Boolean = false, val folderPicker: Boolean = false, val searchPage: Boolean = false,
+            val mediaWall: Boolean = false)
 data class Page(val videos: List<Video>, val hasMore: Boolean, val total: Int = videos.size)
+data class ExternalSubtitle(val index: Int, val label: String, val url: String, val language: String? = null)
+data class ExternalAudio(val index: Int, val label: String, val url: String, val language: String? = null)data class RemoteSubtitle(val id: String, val name: String, val provider: String, val language: String,
+                         val format: String, val comment: String)
+enum class DolbyVisionBaseLayer(val label: String) {
+    HDR10("HDR10"), HDR10_PLUS("HDR10+"), HLG("HLG"), SDR("SDR")
+}
+
+data class DolbyVisionInfo(val profile: Int?, val baseLayer: Boolean?, val enhancementLayer: Boolean?,
+                           val rpu: Boolean?, val compatibilityId: Int?, val rangeType: String) {
+    fun compatibleLayer(): DolbyVisionBaseLayer? {
+        if (baseLayer == false || (profile != null && profile !in 7..8) ||
+            rangeType.equals("DOVIInvalid", true)) return null
+        return when {
+            rangeType.equals("DOVIWithHDR10Plus", true) -> DolbyVisionBaseLayer.HDR10_PLUS
+            rangeType.equals("DOVIWithHDR10", true) || profile == 7 || compatibilityId in setOf(1, 6) ->
+                DolbyVisionBaseLayer.HDR10
+            rangeType.equals("DOVIWithHLG", true) || compatibilityId == 4 -> DolbyVisionBaseLayer.HLG
+            rangeType.equals("DOVIWithSDR", true) || compatibilityId == 2 -> DolbyVisionBaseLayer.SDR
+            else -> null
+        }
+    }
+}
 class Stream(val url: String, val headers: Map<String, String>, val hls: Boolean,
              val itemId: String, val sourceId: String, val sessionId: String, val method: String,
-             val positionMs: Long, val audio: Int?, val subtitle: Int?)
+             val positionMs: Long, val audio: Int?, val subtitle: Int?,
+             val externalSubtitles: List<ExternalSubtitle> = emptyList(),
+             val externalAudios: List<ExternalAudio> = emptyList(),
+             val dolbyVision: DolbyVisionInfo? = null,
+             val dolbyVisionBaseLayer: DolbyVisionBaseLayer? = null, val discImage: Boolean = false,
+             val discPlaylist: Boolean = false, val discDirectory: Boolean = false,
+             val strm: Boolean = false)
 
 enum class Event(val path: String) { START(""), PROGRESS("/Progress"), STOP("/Stopped") }
 
 private fun String.encoded() = URLEncoder.encode(this, "UTF-8").replace("+", "%20")
 private fun JSONObject.text(key: String) = if (isNull(key)) "" else getString(key)
 
+private fun JSONObject.dolbyVision(): DolbyVisionInfo? {
+    val descriptor = listOf(text("Profile"), text("VideoRangeType"), text("CodecTag"), text("Codec"))
+        .joinToString(" ").lowercase()
+    val dvProfile = optInt("DvProfile", -1).takeIf { it > 0 }
+        ?: Regex("""dv(?:he|h1)\.(\d+)""").find(descriptor)?.groupValues?.get(1)?.toIntOrNull()
+    if (dvProfile == null && !descriptor.contains("dolby vision") && !descriptor.contains("dolbyvision") &&
+        !descriptor.contains("dovi") &&
+        !descriptor.contains("dvhe") && !descriptor.contains("dvh1") &&
+        !Regex("""\bdv(?:[0-9.]+|[_a-z]+)?\b""").containsMatchIn(descriptor)) return null
+    fun flag(name: String): Boolean? = when (text(name).lowercase()) {
+        "1", "true" -> true
+        "0", "false" -> false
+        else -> null
+    }
+    return DolbyVisionInfo(dvProfile, flag("BlPresentFlag") ?: flag("DvBlPresentFlag"),
+        flag("ElPresentFlag") ?: flag("DvElPresentFlag"), flag("RpuPresentFlag") ?: flag("DvRpuPresentFlag"),
+        optInt("DvBlSignalCompatibilityId", -1).takeIf { it >= 0 }, text("VideoRangeType"))
+}
+
 class Server(address: String, private val deviceId: String, private val transport: Transport,
-             allowLanHttp: () -> Boolean = { false }) {
+             private val allowLanHttp: () -> Boolean = { false }) {
     private var base = address.trim().trimEnd('/')
     val origin = HttpsOrigin(base, allowLanHttp)
     private val client = "MediaBrowser Client=\"CovePlayer TV\", Device=\"Android TV\", " +
@@ -96,22 +156,38 @@ class Server(address: String, private val deviceId: String, private val transpor
         base = candidate
         if (::account.isInitialized) {
             account = Account(base, deviceId, account.userId, account.name, account.token, account.jellyfin,
-                account.serverId, account.serverName, account.avatarTag)
+                account.serverId, account.serverName, account.avatarTag, account.originAddress)
         }
         return result
     }
 
     fun signIn(name: String, password: String, jellyfinHint: Boolean = false) {
-        val result = withEmbyRoute { address ->
+        fun authenticate(address: String): JSONObject {
             val url = "$address/Users/AuthenticateByName"
             val credentials = JSONObject().put("Username", name.trim()).put("Pw", password)
-            try {
+            return try {
                 transport.request(url, headers, credentials, false)
             } catch (error: ServerError) {
                 if (error.status != 400 && error.status != 422) throw error
                 val lowercase = JSONObject().put("username", name.trim()).put("pw", password)
                 transport.request(url, headers, lowercase, false)
             }
+        }
+        val result = try {
+            withEmbyRoute(::authenticate)
+        } catch (error: ServerError) {
+            if (error.status == 401) throw ServerError("用户名或密码错误，请检查后重试", status = 401)
+            if (jellyfinHint && base.endsWith("/emby", true) && error.routeFailure) {
+                val stripped = base.dropLast(5).trimEnd('/')
+                try {
+                    val response = authenticate(stripped)
+                    base = stripped
+                    response
+                } catch (retryError: ServerError) {
+                    if (retryError.status == 401) throw ServerError("用户名或密码错误，请检查后重试", status = 401)
+                    throw retryError
+                }
+            } else throw error
         }
         val user = result.getJSONObject("User")
         val id = user.text("Id")
@@ -155,10 +231,71 @@ class Server(address: String, private val deviceId: String, private val transpor
         tag?.takeIf { it.isNotBlank() }?.let { "$base/Users/$userId/Images/Primary?tag=${it.encoded()}" }
     }
 
-    fun verifyRoute() {
-        val id = request("/System/Info/Public").text("Id")
+    fun verifySession() {
+        val user = request("/Users/$userId")
+        if (user.text("Id") != account.userId) throw ServerError("会话身份不匹配")
+    }
+
+    fun verifyRoute(): String {
+        val id = withEmbyRoute { address ->
+            transport.request("$address/System/Info/Public", headers, null, false)
+        }.text("Id")
         if (id.isBlank()) throw ServerError("服务器未提供线路标识")
         if (account.serverId.isNotBlank() && id != account.serverId) throw ServerError("服务器标识不匹配")
+        return id
+    }
+
+    // 对齐原版 emby_ext_domains：读取服务器下发的多节点列表，失败时静默返回空列表。
+    fun discoverRoutes(): List<DomainRoute> {
+        if (account.jellyfin) return emptyList()
+        fun extensionUrl(raw: String): String {
+            val clean = raw.trim().trimEnd('/')
+            val root = if (clean.endsWith("/emby", true)) clean else "$clean/emby"
+            return "$root/System/Ext/ServerDomains"
+        }
+        val candidates = listOf(account.rootAddress, account.address).map { it.trim().trimEnd('/') }.distinct()
+        for (root in candidates) {
+            val data = try {
+                val result = transport.request(extensionUrl(root), mapOf("X-Emby-Token" to account.token), null, false)
+                if (!result.optBoolean("ok")) continue
+                result.optJSONArray("data") ?: continue
+            } catch (_: ServerError) {
+                continue
+            } catch (_: IOException) {
+                continue
+            } catch (_: JSONException) {
+                continue
+            } catch (_: IllegalArgumentException) {
+                continue
+            }
+            val routes = mutableListOf<DomainRoute>()
+            val seen = mutableSetOf<String>()
+            for (index in 0 until data.length()) {
+                val item = data.optJSONObject(index) ?: continue
+                val name = item.text("name").trim()
+                val rawUrl = item.text("url").trim()
+                if (name.isEmpty() || rawUrl.isEmpty()) continue
+                val uri = try { URI(rawUrl) } catch (_: java.net.URISyntaxException) { continue }
+                val scheme = uri.scheme?.lowercase() ?: continue
+                if (scheme !in listOf("http", "https") || uri.host.isNullOrBlank() ||
+                    uri.userInfo != null || uri.query != null || uri.fragment != null) continue
+                val normalized = rawUrl.trimEnd('/')
+                if (runCatching { HttpsOrigin(normalized, allowLanHttp) }.isFailure) continue
+                if (seen.add(normalized)) routes.add(DomainRoute(name, normalized))
+            }
+            if (routes.isNotEmpty()) return routes
+        }
+        return emptyList()
+    }
+
+    fun openRoute(candidateUrl: String, expectedServerId: String): Server {
+        val target = candidateUrl.trim().trimEnd('/')
+        val serverId = expectedServerId.ifBlank { account.serverId }
+        val next = Server(target, deviceId, transport, allowLanHttp)
+        next.restore(Account(target, deviceId, account.userId, account.name, account.token, account.jellyfin,
+            serverId, account.serverName, account.avatarTag, account.rootAddress))
+        next.verifyRoute()
+        return next
     }
 
     fun logout() {
@@ -191,9 +328,14 @@ class Server(address: String, private val deviceId: String, private val transpor
                 .firstOrNull { it.text("Type").equals("Video", true) }
             val width = video?.optInt("Width") ?: 0
             val height = video?.optInt("Height") ?: 0
+            val bitrate = source.optLong("Bitrate").takeIf { it > 0 } ?: video?.optLong("BitRate") ?: 0L
+            val bitrateText = if (bitrate > 0) {
+                if (bitrate >= 1_000_000L) "%.1f Mbps".format(bitrate / 1_000_000.0) else "${bitrate / 1000} kbps"
+            } else null
             val audio = tracks("Audio")
             val format = listOfNotNull(
                 if (width > 0 && height > 0) "${width}×$height" else null,
+                bitrateText,
                 video?.text("Codec")?.uppercase(), video?.text("VideoRangeType"),
                 source.text("Container").uppercase(), audio.firstOrNull()?.label
             ).filter { it.isNotBlank() }.joinToString("  ·  ")
@@ -236,6 +378,7 @@ class Server(address: String, private val deviceId: String, private val transpor
         val poster = when {
             primary.isNotBlank() -> image(id, "Primary", 450, primary)
             series.isNotBlank() && seriesTag.isNotBlank() -> image(series, "Primary", 450, seriesTag)
+            series.isNotBlank() -> image(series, "Primary", 450, "")
             else -> background ?: image(id, "Primary", 450, "")
         }
         val people = item.optJSONArray("People")
@@ -254,7 +397,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             val personId = person.text("Id")
             val tag = person.text("PrimaryImageTag")
             val photo = if (personId.isNotBlank() && tag.isNotBlank()) image(personId, "Primary", 180, tag) else null
-            Person(personId, name, role, photo = photo)
+            Person(personId, name, role, photo = photo, tmdbId = person.optJSONObject("ProviderIds")?.optInt("Tmdb") ?: 0)
         }
         val chapters = item.optJSONArray("Chapters")
         val timeline = (0 until (chapters?.length() ?: 0)).mapNotNull { index ->
@@ -270,8 +413,12 @@ class Server(address: String, private val deviceId: String, private val transpor
             val name = chapter.text("Name").trim().ifBlank { marker.ifBlank { "章节 ${index + 1}" } }
             Chapter(name, ticks / 10000, marker)
         }.sortedBy { it.startMs }
+        val isSeries = item.text("Type") == "Series"
+        val episodeCount = if (isSeries) {
+            item.optInt("RecursiveItemCount", 0).coerceAtLeast(0)
+        } else 0
         return Video(id, title, poster,
-            item.text("Type") == "Series", data?.optBoolean("IsFavorite") == true,
+            isSeries, data?.optBoolean("IsFavorite") == true,
             (data?.optLong("PlaybackPositionTicks") ?: 0L).coerceAtLeast(0) / 10000, versions,
             item.text("Overview"), meta, background, series.ifBlank { null },
             item.text("SeasonId").ifBlank { null }, duration, data?.optBoolean("Played") == true, credits, timeline,
@@ -279,7 +426,27 @@ class Server(address: String, private val deviceId: String, private val transpor
             item.optBoolean("CanDownload", true), item.optJSONObject("ProviderIds")?.optInt("Tvdb") ?: 0,
             item.optJSONObject("ProviderIds")?.optInt("Tmdb") ?: 0, logo, year, genres,
             item.optDouble("CommunityRating").takeIf { it > 0 && it <= 10 }, item.text("PremiereDate").take(10),
-            item.text("Type"))
+            item.text("Type"), item.optJSONObject("Trickplay")?.let(::trickplay).orEmpty(), episodeCount,
+            item.text("OfficialRating"), item.optJSONObject("ProviderIds")?.text("Imdb").orEmpty(),
+            data?.text("LastPlayedDate").orEmpty())
+    }
+
+    private fun trickplay(sources: JSONObject): Map<String, List<TrickplayTile>> = buildMap {
+        for (source in sources.keys().asSequence().take(32)) {
+            val sizes = sources.optJSONObject(source) ?: continue
+            val tiles = sizes.keys().asSequence().take(16).mapNotNull(sizes::optJSONObject).map {
+                TrickplayTile(it.optInt("Width"), it.optInt("Height"), it.optInt("TileWidth"),
+                    it.optInt("TileHeight"), it.optInt("ThumbnailCount"), it.optInt("Interval"))
+            }.filter { it.valid }.toList()
+            if (tiles.isNotEmpty()) put(source, tiles)
+        }
+    }
+
+    fun previewUrl(itemId: String, sourceId: String, width: Int, tile: Int? = null): String {
+        val path = "/Videos/${itemId.encoded()}"
+        val source = sourceId.encoded()
+        return if (tile == null) "$base$path/index.bif?Width=$width&MediaSourceId=$source"
+        else "$base$path/Trickplay/$width/$tile.jpg?MediaSourceId=$source"
     }
 
     fun folders(series: String? = null): List<Folder> {
@@ -291,7 +458,17 @@ class Server(address: String, private val deviceId: String, private val transpor
         val items = request(path).getJSONArray("Items")
         return List(items.length()) {
             val item = items.getJSONObject(it)
-            Folder(item.getString("Id"), item.getString("Name"))
+            val folderId = item.getString("Id")
+            val primaryTag = item.optJSONObject("ImageTags")?.text("Primary").orEmpty()
+            val backdropTag = item.optJSONArray("BackdropImageTags")?.optString(0).orEmpty()
+            val cover = when {
+                primaryTag.isNotBlank() -> "$base/Items/${folderId.encoded()}/Images/Primary?maxWidth=640&tag=${primaryTag.encoded()}"
+                backdropTag.isNotBlank() -> "$base/Items/${folderId.encoded()}/Images/Backdrop/0?maxWidth=640&tag=${backdropTag.encoded()}"
+                series == null -> "$base/Items/${folderId.encoded()}/Images/Primary?maxWidth=640"
+                else -> null
+            }
+            Folder(folderId, item.getString("Name"),
+                if (series == null) item.text("CollectionType").lowercase() else "", cover)
         }
     }
 
@@ -304,14 +481,15 @@ class Server(address: String, private val deviceId: String, private val transpor
     }
 
     fun people(term: String): List<Person> {
-        val path = "/Persons?UserId=$userId&SearchTerm=${term.encoded()}&Limit=50&Fields=Overview,ProductionLocations,PremiereDate,EndDate"
+        val path = "/Persons?UserId=$userId&SearchTerm=${term.encoded()}&Limit=50&Fields=Overview,ProductionLocations,PremiereDate,EndDate,ProviderIds"
         val items = request(path).getJSONArray("Items")
         return List(items.length()) { i ->
             val person = items.getJSONObject(i)
             val locations = person.optJSONArray("ProductionLocations")
             val bio = listOf(person.text("PremiereDate").take(10), person.text("EndDate").take(10),
                 locations?.optString(0).orEmpty(), person.text("Overview")).filter { it.isNotBlank() }.joinToString("\n")
-            Person(person.getString("Id"), person.getString("Name"), bio = bio)
+            Person(person.getString("Id"), person.getString("Name"), bio = bio,
+                tmdbId = person.optJSONObject("ProviderIds")?.optInt("Tmdb") ?: 0)
         }
     }
 
@@ -321,24 +499,63 @@ class Server(address: String, private val deviceId: String, private val transpor
         return List(items.length()) { items.getJSONObject(it).getString("Name") }.distinct()
     }
 
+    /** 读取媒体库汇总，供电视端统计页和工作台复用。 */
+    fun libraryCounts(): Map<String, Int> {
+        val path = if (account.jellyfin) "/Items/Counts?UserId=$userId" else
+            "/Users/$userId/Items/Counts?UserId=$userId"
+        return runCatching {
+            val json = request(path)
+            mapOf("movies" to json.optInt("MovieCount"), "series" to json.optInt("SeriesCount"),
+                "episodes" to json.optInt("EpisodeCount"), "songs" to json.optInt("SongCount"),
+                "albums" to json.optInt("AlbumCount"), "videos" to json.optInt("VideoCount"))
+                .filterValues { it > 0 }
+        }.getOrDefault(emptyMap())
+    }
+
     fun adjacentEpisode(series: String, current: String, forward: Boolean): Video? {
-        // StartItemId 可直接定位下一集。上一集需要保留前一页末项，兼容跨季和缺集。
-        var query = Query(seriesId = series, startItem = if (forward) current else null)
-        var previous: Video? = null
-        var found = false
-        do {
-            val page = browse(query, limit = if (forward) 2 else 50)
-            for (episode in page.videos) {
-                if (found) return episode
-                if (episode.id == current) {
-                    if (!forward) return previous
-                    found = true
-                }
-                previous = episode
+        // 支持 StartItemId 的服务可以直接定位。忽略该参数的线路仍可通过分页查找。
+        if (forward) {
+            val page = try {
+                browse(Query(seriesId = series, startItem = current), limit = 2)
+            } catch (error: ServerError) {
+                if (error.status !in listOf(400, 422)) throw error
+                null
             }
-            query = query.copy(offset = query.offset + page.videos.size)
-        } while (page.hasMore && !forward)
+            if (page?.videos?.firstOrNull()?.id == current) {
+                page.videos.getOrNull(1)?.takeIf { it.id != current }?.let { return it }
+            }
+        }
+        var previous: Video? = null
+        for (page in episodePages(series)) for (episode in page.videos) {
+            if (episode.id != current && forward && previous?.id == current) return episode
+            if (!forward && episode.id == current) return previous
+            previous = episode
+        }
         return null
+    }
+
+    fun episodeToPlay(series: String): Video? {
+        var first: Video? = null
+        for (page in episodePages(series)) {
+            if (first == null) first = page.videos.firstOrNull()
+            val remaining = page.videos.filterNot { it.played }
+            if (remaining.isNotEmpty()) {
+                return remaining.firstOrNull { it.positionMs > 0 } ?: remaining.first()
+            }
+        }
+        return first
+    }
+
+    private fun episodePages(series: String): Sequence<Page> = sequence {
+        var offset = 0
+        val visited = mutableSetOf<String>()
+        do {
+            val page = browse(Query(seriesId = series, offset = offset), limit = 50)
+            val first = page.videos.firstOrNull() ?: break
+            if (!visited.add(first.id)) throw ServerError("服务器重复返回相同的剧集页")
+            yield(page)
+            offset += page.videos.size
+        } while (page.hasMore)
     }
 
     fun episodePage(series: String, current: Video): Pair<Int, Page> {
@@ -354,6 +571,26 @@ class Server(address: String, private val deviceId: String, private val transpor
             offset += page.videos.size
         } while (page.hasMore)
         throw ServerError("剧集列表中未找到当前单集")
+    }
+
+    fun matchEpisode(series: String, season: Int, episode: Int): Video? {
+        val matches = episodePages(series).flatMap { it.videos.asSequence() }
+            .filter { it.seasonNumber == season && it.episodeNumber == episode }.take(2).toList()
+        return matches.singleOrNull()?.let { details(it.id) }
+    }
+
+    fun counterparts(video: Video): List<Video> {
+        val ids = listOfNotNull(video.tmdbId.takeIf { it > 0 }?.let { "tmdb.$it" },
+            video.tvdbId.takeIf { it > 0 }?.let { "tvdb.$it" }, video.imdbId.takeIf { it.isNotBlank() }?.let { "imdb.$it" })
+        if (ids.isEmpty() || video.kind !in listOf("Movie", "Episode", "Series")) return emptyList()
+        val path = "$itemsPath?UserId=$userId&Recursive=true&IncludeItemTypes=${video.kind}" +
+            "&AnyProviderIdEquals=${ids.joinToString(",").encoded()}&Fields=ProviderIds,MediaSources,MediaStreams,SeriesName,ParentIndexNumber,IndexNumber&Limit=30&EnableUserData=true"
+        val items = request(path).getJSONArray("Items")
+        return List(items.length()) { this.video(items.getJSONObject(it)) }.filter { other ->
+            other.kind == video.kind && (video.kind != "Episode" || video.seasonNumber == other.seasonNumber && video.episodeNumber == other.episodeNumber) &&
+                (video.tmdbId > 0 && video.tmdbId == other.tmdbId || video.tvdbId > 0 && video.tvdbId == other.tvdbId ||
+                    video.imdbId.isNotBlank() && video.imdbId == other.imdbId)
+        }
     }
 
     fun browse(query: Query, limit: Int = 30): Page {
@@ -386,10 +623,10 @@ class Server(address: String, private val deviceId: String, private val transpor
         }
         val start = query.startItem?.let { "&StartItemId=${it.encoded()}" } ?: ""
         val fields = if (query.home || query.resume) {
-            "Overview,Genres,ImageTags,BackdropImageTags,ProductionYear,CommunityRating,RunTimeTicks,SeriesPrimaryImageTag"
+            "Overview,Genres,ImageTags,BackdropImageTags,ProductionYear,CommunityRating,OfficialRating,ProviderIds,RunTimeTicks,SeriesPrimaryImageTag,RecursiveItemCount,ChildCount"
         } else if (query.seriesId != null) {
             "Overview,Genres,SeriesName,SeriesId,SeasonId,ParentIndexNumber,IndexNumber,RunTimeTicks,ImageTags"
-        } else "Overview,Genres"
+        } else "Overview,Genres,ProductionYear,CommunityRating,OfficialRating,ProviderIds,ImageTags,RecursiveItemCount,ChildCount"
         val page = "$path$start&Fields=$fields&EnableUserData=true&StartIndex=${query.offset}&Limit=$limit"
         val (items, total) = withEmbyRoute { address ->
             val result = transport.request(address + page, headers, null, false)
@@ -406,13 +643,19 @@ class Server(address: String, private val deviceId: String, private val transpor
     }
 
     fun details(id: String): Video {
-        val fields = "Fields=MediaSources,MediaStreams,Overview,Genres,People,Chapters,ProviderIds,PremiereDate,ImageTags,BackdropImageTags&EnableUserData=true"
+        val fields = "Fields=MediaSources,MediaStreams,Overview,Genres,People,Chapters,ProviderIds,PremiereDate,ImageTags,BackdropImageTags,OfficialRating,RecursiveItemCount"
         val item = withEmbyRoute { address ->
             // Emya 的列表接口不按 Ids 过滤，直接读取用户的单条详情。
             if (!address.endsWith("/emby", true) || account.jellyfin) {
-                val url = "$address/Items?UserId=$userId&Ids=${id.encoded()}&$fields&Limit=1"
+                val url = "$address/Items?UserId=$userId&Ids=${id.encoded()}&EnableUserData=true&Limit=1&$fields"
                 try {
-                    val page = transport.request(url, headers, null, false)
+                    val page = if (!account.jellyfin) transport.request(url, headers, null, false) else try {
+                        transport.request("$url,Trickplay", headers, null, false)
+                    } catch (error: ServerError) {
+                        // 旧版 Jellyfin 可能拒绝未知的详情字段。
+                        if (error.status != 400) throw error
+                        transport.request(url, headers, null, false)
+                    }
                     val first = page.optJSONArray("Items")?.optJSONObject(0)
                     if (first != null && first.text("Id") == id) return@withEmbyRoute first
                 } catch (error: ServerError) {
@@ -420,13 +663,38 @@ class Server(address: String, private val deviceId: String, private val transpor
                 }
                 if (account.jellyfin) throw ServerError("媒体已不可用，请刷新列表")
             }
-            val url = "$address/Users/$userId/Items/${id.encoded()}?$fields"
+            val url = "$address/Users/$userId/Items/${id.encoded()}?$fields&EnableUserData=true"
             transport.request(url, headers, null, false)
         }
         if (item.text("Id") != id) throw ServerError("服务器返回的媒体详情与所选影片不符")
         return video(item)
     }
 
+    fun searchRemoteSubtitles(id: String, language: String): List<RemoteSubtitle> {
+        val code = language.trim().lowercase()
+        if (!Regex("^[a-z]{2,8}([_-][a-z]{2,8})?$").matches(code)) throw ServerError("字幕语言代码无效")
+        val path = "/Items/${id.encoded()}/RemoteSearch/Subtitles/${code.encoded()}"
+        val values = withEmbyRoute { address ->
+            val response = transport.request(address + path, headers, null, false)
+            response.optJSONArray("Items") ?: JSONArray()
+        }
+        return (0 until values.length()).mapNotNull { index ->
+            val item = values.optJSONObject(index) ?: return@mapNotNull null
+            val subtitleId = item.text("Id").trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val name = item.text("Name").ifBlank { item.text("Title") }.trim().take(160)
+            if (name.isEmpty()) return@mapNotNull null
+            RemoteSubtitle(subtitleId, name, item.text("ProviderName").trim().take(80),
+                item.text("Language").ifBlank { code }.take(20), item.text("Format").trim().take(12),
+                item.text("Comment").trim().take(240))
+        }.distinctBy { it.id }
+    }
+
+    fun downloadRemoteSubtitle(id: String, subtitleId: String) {
+        val safe = subtitleId.trim().takeIf { it.isNotEmpty() && it.length <= 256 && !it.contains('/') }
+            ?: throw ServerError("字幕编号无效")
+        val path = "/Items/${id.encoded()}/RemoteSearch/Subtitles/${safe.encoded()}"
+        withEmbyRoute { address -> transport.request(address + path, headers, JSONObject(), false) }
+    }
     fun mediaSegments(id: String): List<MediaSegment> {
         val path = if (account.jellyfin) "/MediaSegments/${id.encoded()}" else "/Items/${id.encoded()}/MediaSegments"
         val values = request(path).optJSONArray("Items") ?: return emptyList()
@@ -499,6 +767,34 @@ class Server(address: String, private val deviceId: String, private val transpor
         request("/Sessions/Playing${event.path}", body)
     }
 
+    fun castPlayback(video: Video, sourceId: String?, audio: Int?, subtitle: Int?): Pair<Stream, String> {
+        val stream = playback(video, transcode = true, audioCodecs = "aac",
+            sourceId = sourceId, audio = audio, subtitle = subtitle)
+        val address = URI(stream.url)
+        val host = address.host.lowercase().removeSurrounding("[", "]").trimEnd('.')
+        if (host == "localhost" || host.endsWith(".localhost") || host.startsWith("127.") ||
+            host == "0.0.0.0" || host.contains(':') &&
+            java.net.InetAddress.getByName(host).let { it.isAnyLocalAddress || it.isLoopbackAddress || it.isLinkLocalAddress }) {
+            throw ServerError("接收设备需要能直接访问服务器，请先切换到可达线路")
+        }
+        val mediaPath = URI(base).path.trimEnd('/') + "/Videos/${video.id}/"
+        if (!stream.hls || stream.method != "Transcode" || !origin.allowsResource(stream.url) ||
+            !sameServer(stream.url) || address.path != address.normalize().path ||
+            !address.path.startsWith(mediaPath, ignoreCase = true) ||
+            !address.path.endsWith(".m3u8", ignoreCase = true) ||
+            stream.headers != headers) {
+            throw ServerError("服务器未提供接收设备可直接读取的同源 HLS 转码流")
+        }
+        val auth = if (account.jellyfin) "ApiKey" else "api_key"
+        val query = address.rawQuery.orEmpty().split('&').filter { parameter ->
+            val name = java.net.URLDecoder.decode(parameter.substringBefore('='), "UTF-8")
+            name.isNotBlank() && !name.replace("_", "").equals("apikey", ignoreCase = true)
+        }
+        val url = stream.url.substringBefore('#').substringBefore('?') + "?" +
+            (query + "$auth=${account.token.encoded()}").joinToString("&")
+        return stream to url
+    }
+
     fun playback(
         video: Video,
         transcode: Boolean,
@@ -506,9 +802,14 @@ class Server(address: String, private val deviceId: String, private val transpor
         baselineOnly: Boolean = false,
         sourceId: String? = null,
         audio: Int? = null, subtitle: Int? = null, bitrate: Int = 6000000,
-        videoCodecs: Set<String> = setOf("h264")
+        videoCodecs: Set<String> = setOf("h264"),
+        allowDolbyVision: (DolbyVisionInfo) -> Boolean = { "dolby-vision" in videoCodecs },
+        dolbyVisionBaseLayer: (DolbyVisionInfo) -> DolbyVisionBaseLayer? = { null },
+        allowDiscImage: Boolean = false, sourceOrder: String = "自动选择"
     ): Stream {
-        val direct = JSONObject().put("Type", "Video").put("Container", "mp4,m4v,mkv,mov,ts,webm")
+        // ISO 由现代版通过 UDF 随机读取，必须在设备档案中声明为可直放容器，
+        // 否则 Emby/Jellyfin 可能在返回媒体源前就把镜像排除掉。
+        val direct = JSONObject().put("Type", "Video").put("Container", "mp4,m4v,mkv,mov,ts,webm,iso")
             .put("VideoCodec", videoCodecs.joinToString(",")).put("AudioCodec", audioCodecs)
         val hls = JSONObject().put("Type", "Video").put("Context", "Streaming")
             .put("Protocol", "hls").put("Container", "ts").put("VideoCodec", "h264")
@@ -536,6 +837,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             .put("EnableTranscoding", true).put("MaxStreamingBitrate", limit)
         val path = buildString {
             append("/Items/${video.id.encoded()}/PlaybackInfo?UserId=$userId&MaxStreamingBitrate=$limit")
+            if (transcode) append("&EnableDirectPlay=false&EnableDirectStream=false&AllowVideoStreamCopy=false")
             sourceId?.let { append("&MediaSourceId=${it.encoded()}") }
             audio?.let { append("&AudioStreamIndex=$it") }
             subtitle?.let { append("&SubtitleStreamIndex=$it") }
@@ -559,50 +861,191 @@ class Server(address: String, private val deviceId: String, private val transpor
             .filter { sourceId == null || it.text("Id") == sourceId }
         if (sourceId != null && options.isEmpty()) throw ServerError("所选版本已不可用，请重新选择")
         if (options.isEmpty()) throw ServerError("服务器未返回媒体源")
-        val directSource = if (transcode) null else options.firstOrNull { source ->
-            val streams = source.optJSONArray("MediaStreams") ?: JSONArray()
-            val codec = (0 until streams.length()).asSequence().map { streams.getJSONObject(it) }
-                .firstOrNull { it.text("Type").equals("Video", true) }?.text("Codec")?.lowercase()
-            val compatible = codec.isNullOrBlank() || codec in videoCodecs
+        fun videoStream(source: JSONObject): JSONObject? {
+            val streams = source.optJSONArray("MediaStreams") ?: return null
+            return (0 until streams.length()).asSequence().mapNotNull { streams.optJSONObject(it) }
+                .firstOrNull { it.text("Type").equals("Video", true) }
+        }
+        fun baseLayer(source: JSONObject, dv: DolbyVisionInfo): DolbyVisionBaseLayer? {
+            val containers = source.text("Container").lowercase().split(',')
+            if (baselineOnly || "hevc" !in videoCodecs ||
+                containers.none { it in setOf("mkv", "mp4", "mov", "m4v") }) return null
+            return dolbyVisionBaseLayer(dv)
+        }
+        fun isoImage(source: JSONObject) = source.text("VideoType").equals("Iso", true) ||
+            source.text("Container").equals("iso", true) ||
+            source.text("Path").substringBefore('?').endsWith(".iso", true)
+        // 只探测服务器明确提供的同源 HTTP(S) 目录或直放 URL。
+        // PlaybackInfo 中的本地文件路径无法从电视访问。
+        fun bluRayDirectory(source: JSONObject): String? {
+            if (!source.text("VideoType").equals("BluRay", true)) return null
+            return sequenceOf("DirectStreamUrl", "Path").mapNotNull { field ->
+                val path = runCatching { URI(source.text(field).trim()) }.getOrNull() ?: return@mapNotNull null
+                if (path.rawPath.orEmpty().trimEnd('/').substringAfterLast('/').equals("BDMV", true) &&
+                    path.path.orEmpty().split('/').none { it == "." || it == ".." || '\\' in it } &&
+                    path.rawFragment == null && (path.isAbsolute || field == "DirectStreamUrl" && path.rawAuthority == null)) {
+                    val url = if (path.isAbsolute) path.toString() else runCatching { mediaUrl(path.toString()) }.getOrNull()
+                    url?.takeIf { sameServer(it) && origin.allowsResource(it) }
+                } else null
+            }.firstOrNull()
+        }
+        fun bluRayFile(source: JSONObject): Boolean {
+            if (!source.text("VideoType").equals("BluRay", true)) return false
+            val paths = listOf(source.text("DirectStreamUrl"), source.text("Path"), source.text("TranscodingUrl"))
+            return paths.any {
+                val path = it.substringBefore('?').substringBefore('#')
+                path.endsWith(".m2ts", true) ||
+                    path.endsWith(".mpls", true) && Regex("/BDMV/PLAYLIST/", RegexOption.IGNORE_CASE).containsMatchIn(path)
+            }
+        }
+        val ordered = options.sortedByDescending { candidate ->
+            val track = videoStream(candidate)
+            val rate = candidate.optLong("Bitrate").takeIf { it > 0 } ?: track?.optLong("BitRate") ?: 0L
+            when (sourceOrder) {
+                "优先直放" -> if (candidate.optBoolean("SupportsDirectPlay")) 1L else 0L
+                "优先高分辨率" -> track?.optLong("Width") ?: 0L
+                "优先高码率" -> rate
+                "优先低码率" -> if (rate > 0) -rate else Long.MIN_VALUE
+                "优先 Dolby Vision" -> if (track?.dolbyVision()?.let(allowDolbyVision) == true) 1L else 0L
+                "优先 HDR" -> if (track?.text("VideoRange")?.contains("HDR", true) == true) 1L else 0L
+                else -> 0L
+            }
+        }
+        val directSource = if (transcode) null else ordered.firstOrNull { source ->
+            if (isoImage(source)) return@firstOrNull allowDiscImage
+            val directory = bluRayDirectory(source) != null
+            if (source.text("VideoType").equals("BluRay", true) && !directory && !bluRayFile(source)) return@firstOrNull false
+            val video = videoStream(source)
+            val codec = video?.text("Codec")?.lowercase()
+            val dv = video?.dolbyVision()
+            val compatible = if (dv != null) !dv.rangeType.equals("DOVIInvalid", true) &&
+                (allowDolbyVision(dv) || !directory && baseLayer(source, dv) != null)
+                else codec.isNullOrBlank() || codec in videoCodecs
             val directUrl = source.text("DirectStreamUrl").isNotBlank()
             val canStream = source.optBoolean("SupportsDirectStream", true) && directUrl
             // 部分服务省略能力标志和地址，只在已识别编码且没有转码地址时尝试静态流。
             val staticFallback = !baselineOnly && codec in videoCodecs && !source.has("SupportsDirectPlay") &&
                 !directUrl && source.text("TranscodingUrl").isBlank()
-            compatible && (source.optBoolean("SupportsDirectPlay") || canStream || staticFallback)
+            compatible && (directory || source.optBoolean("SupportsDirectPlay") || canStream || staticFallback)
         }
-        val source = directSource ?: options.firstOrNull { it.text("TranscodingUrl").isNotBlank() }
+        val transcodingSource = ordered.firstOrNull { it.text("TranscodingUrl").isNotBlank() }
+        if (!transcode && directSource == null) {
+            val fallback = transcodingSource ?: options.first()
+            if (videoStream(fallback)?.dolbyVision() != null || isoImage(fallback) ||
+                fallback.text("VideoType").equals("BluRay", true)) {
+                return playback(video, true, audioCodecs, baselineOnly, fallback.text("Id").ifBlank { sourceId },
+                    audio, subtitle, bitrate, videoCodecs, allowDolbyVision, dolbyVisionBaseLayer)
+            }
+        }
+        val source = directSource ?: transcodingSource
+            ?: options.firstOrNull()?.takeIf { transcode }
             ?: throw ServerError(if (transcode) "服务器未返回转码地址，请使用自动画质和默认音轨"
                 else "没有可直放的媒体源，服务器也未提供转码地址")
         val id = source.text("Id").ifBlank { video.id }
+        val dv = videoStream(source)?.dolbyVision()
+        val discImage = directSource != null && isoImage(source)
+        val discDirectory = directSource?.let(::bluRayDirectory)
+        val layer = if (directSource != null && !discImage && discDirectory == null && dv != null && !allowDolbyVision(dv)) baseLayer(source, dv) else null
         val method = when {
             directSource == null -> "Transcode"
-            source.text("DirectStreamUrl").isNotBlank() -> "DirectStream"
+            discImage || discDirectory != null -> "DirectPlay"
+            layer == null && source.text("DirectStreamUrl").isNotBlank() -> "DirectStream"
             else -> "DirectPlay"
         }
-        val mediaPath = when {
-            method == "Transcode" -> source.getString("TranscodingUrl")
+        val mediaPath = discDirectory ?: when {
+            method == "Transcode" -> source.text("TranscodingUrl").ifBlank {
+                buildString {
+                    append("/Videos/${video.id.encoded()}/master.m3u8?MediaSourceId=${id.encoded()}")
+                    append("&DeviceId=${deviceId.encoded()}&VideoCodec=h264&AudioCodec=aac&AllowVideoStreamCopy=false")
+                    audio?.let { append("&AudioStreamIndex=$it") }
+                    subtitle?.let { append("&SubtitleStreamIndex=$it") }
+                }
+            }
             method == "DirectStream" -> source.getString("DirectStreamUrl")
-            source.text("Path").startsWith("https://", true) ||
-                origin.cleartext && sameServer(source.text("Path")) -> source.getString("Path")
+            !discImage && (source.text("Path").startsWith("https://", true) ||
+                origin.cleartext && sameServer(source.text("Path"))) -> source.getString("Path")
             else -> buildString {
                 append("/Videos/${video.id.encoded()}/stream")
                 val container = source.text("Container").trim()
-                if (container.matches(Regex("[a-zA-Z0-9]+"))) append(".$container")
+                val extension = if (discImage) "iso" else container.substringBefore(',')
+                if (extension.matches(Regex("[a-zA-Z0-9]+"))) append(".$extension")
                 append("?Static=true&MediaSourceId=${id.encoded()}&DeviceId=${deviceId.encoded()}")
                 val tag = source.text("ETag")
                 if (tag.isNotBlank()) append("&Tag=${tag.encoded()}")
             }
         }
-        val url = mediaUrl(mediaPath.trim())
+        val url = (discDirectory ?: mediaUrl(mediaPath.trim())).let { resolved ->
+            if (method != "Transcode" || dv == null || !sameServer(resolved)) resolved
+            else {
+                val beforeFragment = resolved.substringBefore('#')
+                val query = beforeFragment.substringAfter('?', "").split('&').filter {
+                    it.isNotBlank() && !it.substringBefore('=').equals("AllowVideoStreamCopy", true)
+                }
+                val fragment = resolved.substringAfter('#', "").let { if (it.isEmpty()) "" else "#$it" }
+                beforeFragment.substringBefore('?') + "?" + (query + "AllowVideoStreamCopy=false").joinToString("&") + fragment
+            }
+        }
+        val discPlaylist = directSource != null && source.text("VideoType").equals("BluRay", true) &&
+            url.substringBefore('?').substringBefore('#').let { path ->
+                path.endsWith(".mpls", true) && Regex("/BDMV/PLAYLIST/", RegexOption.IGNORE_CASE).containsMatchIn(path)
+            }
         val required = source.optJSONObject("RequiredHttpHeaders") ?: JSONObject()
         val extra = required.keys().asSequence().associateWith { required.getString(it) }
         val isHls = url.substringBefore('?').endsWith(".m3u8", true) ||
             (method == "Transcode" && source.text("TranscodingSubProtocol").ifBlank { "hls" }.equals("hls", true))
+        val sourceStreams = source.optJSONArray("MediaStreams") ?: JSONArray()
+        val externalSubtitles = (0 until sourceStreams.length()).mapNotNull { i ->
+            val entry = sourceStreams.optJSONObject(i) ?: return@mapNotNull null
+            if (!entry.text("Type").equals("Subtitle", true)) return@mapNotNull null
+            val delivery = entry.text("DeliveryUrl")
+            if (!entry.optBoolean("IsExternal") && delivery.isBlank()) return@mapNotNull null
+            val deliveryExt = delivery.substringBefore('?').substringAfterLast('.', "").lowercase()
+            val codec = entry.text("Codec").lowercase()
+            val ext = when (deliveryExt.ifBlank { codec }) {
+                "srt", "subrip" -> "srt"
+                "vtt", "webvtt" -> "vtt"
+                "ass", "ssa" -> "ass"
+                else -> when (codec) {
+                    "srt", "subrip" -> "srt"
+                    "vtt", "webvtt" -> "vtt"
+                    "ass", "ssa" -> "ass"
+                    else -> return@mapNotNull null
+                }
+            }
+            val subIndex = entry.optInt("Index", -1)
+            if (subIndex < 0) return@mapNotNull null
+            val subPath = delivery.ifBlank {
+                "/Videos/${video.id.encoded()}/${id.encoded()}/Subtitles/$subIndex/0/Stream.$ext"
+            }
+            val subUrl = runCatching { mediaUrl(subPath.trim()) }.getOrNull() ?: return@mapNotNull null
+            val lang = entry.text("Language").ifBlank { null }
+            val label = entry.text("DisplayTitle").ifBlank {
+                listOf("#$subIndex", lang.orEmpty(), codec).filter { it.isNotBlank() }.joinToString(" ")
+            }
+            ExternalSubtitle(subIndex, label, subUrl, lang)
+        }
+        val externalAudios = (0 until sourceStreams.length()).mapNotNull { i ->
+            val entry = sourceStreams.optJSONObject(i) ?: return@mapNotNull null
+            if (!entry.text("Type").equals("Audio", true)) return@mapNotNull null
+            val delivery = entry.text("DeliveryUrl")
+            if (!entry.optBoolean("IsExternal") || delivery.isBlank()) return@mapNotNull null
+            val audioIndex = entry.optInt("Index", -1)
+            if (audioIndex < 0) return@mapNotNull null
+            val codec = entry.text("Codec").lowercase()
+            val audioUrl = runCatching { mediaUrl(delivery.trim()) }.getOrNull() ?: return@mapNotNull null
+            val lang = entry.text("Language").ifBlank { null }
+            val label = entry.text("DisplayTitle").ifBlank {
+                listOf("#$audioIndex", lang.orEmpty(), codec).filter { it.isNotBlank() }.joinToString(" ")
+            }
+            ExternalAudio(audioIndex, label, audioUrl, lang)
+        }
         return Stream(url, extra + headers, isHls,
             video.id, id, result.text("PlaySessionId"), method, video.positionMs,
             audio ?: source.optInt("DefaultAudioStreamIndex").takeUnless { source.isNull("DefaultAudioStreamIndex") },
-            subtitle ?: source.optInt("DefaultSubtitleStreamIndex").takeUnless { source.isNull("DefaultSubtitleStreamIndex") })
+            subtitle ?: source.optInt("DefaultSubtitleStreamIndex").takeUnless { source.isNull("DefaultSubtitleStreamIndex") },
+            externalSubtitles, externalAudios, dv, layer, discImage, discPlaylist, discDirectory != null,
+            source.text("Container").equals("strm", true) ||
+                source.text("Path").substringBefore('?').substringBefore('#').endsWith(".strm", true))
     }
 
     private fun mediaUrl(path: String): String {

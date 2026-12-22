@@ -24,12 +24,15 @@ private class Work(val id: Long, val title: String)
 private class Episode(val id: Long, val title: String, val number: Int)
 private class Comment(val time: Long, val text: String, val mode: Int, val color: Int) {
     var lane = -1
+    var widthPx = -1f
 }
 
-private class DanmuApi(address: String, prefs: SharedPreferences) {
+private class DanmuApi(address: String, prefs: SharedPreferences, services: CoveServices) {
     private val endpoint = Uri.parse(address)
-    private val appId = prefs.getString("dmAppId", "").orEmpty()
-    private val secret = prefs.getString("dmAppSecret", "").orEmpty().let {
+    // 地址与凭据必须来自同一套配置，自定义接口不能使用内置应用签名。
+    private val builtin = !prefs.contains("dmAddress") && address == services.dandanUrl
+    private val appId = if (builtin) services.dandanId else prefs.getString("dmAppId", "").orEmpty()
+    private val secret = if (builtin) services.dandanSecret else prefs.getString("dmAppSecret", "").orEmpty().let {
         if (prefs.getBoolean("dmEncrypted", false) && android.os.Build.VERSION.SDK_INT >= 23)
             TokenKey.decrypt("danmu-$appId", it) else it
     }
@@ -150,15 +153,67 @@ internal class DanmakuView(
     private val main = Handler(Looper.getMainLooper())
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val defaultReduced = context.reducedMemory()
+    private val services = CoveServices.get(context)
     private var worker: Thread? = null
+    private var heatJob: java.util.concurrent.Future<*>? = null
+    private var heatDuration = -1L
+    private var heatDelay = 0L
+    private var heat = floatArrayOf()
+    private var filterJob: Thread? = null
+    private var original = emptyList<Comment>()
     private var comments = emptyList<Comment>()
+        set(value) {
+            heatJob?.cancel(false)
+            field = value
+            heatDuration = -1L
+            heat = floatArrayOf()
+        }
+
+    // 同一批评论只在时长或弹幕偏移变化后重新分桶。绘制时不扫描评论。
+    fun heatmap(length: Long): FloatArray {
+        if (length == heatDuration && delay == heatDelay) return heat
+        heatDuration = length
+        heatDelay = delay
+        heat = floatArrayOf()
+        if (length <= 0L || comments.isEmpty()) return heat
+        val source = comments
+        val offset = delay
+        heatJob?.cancel(false)
+        heatJob = requests.submit {
+            val result = density(source, length, offset)
+            main.post { if (comments === source && heatDuration == length && delay == offset) heat = result }
+        }
+        return heat
+    }
+
+    private fun density(source: List<Comment>, length: Long, offset: Long): FloatArray {
+        val n = (length / 3000).coerceIn(32L, if (defaultReduced) 96L else 240L).toInt()
+        val bins = FloatArray(n)
+        for (comment in source) {
+            val at = comment.time + offset
+            if (at in 0 until length) bins[(at * n / length).toInt()]++
+        }
+        val peak = bins.maxOrNull() ?: return floatArrayOf()
+        if (peak == 0f) return floatArrayOf()
+        val heat = FloatArray(n * 2)
+        for (i in bins.indices) {
+            val value = (bins[(i - 1).coerceAtLeast(0)] + 2f * bins[i] + bins[(i + 1).coerceAtMost(n - 1)]) / 4f
+            heat[2 * i] = i.toFloat() / (n - 1)
+            heat[2 * i + 1] = 1f - kotlin.math.sqrt(value / peak)
+        }
+        return heat
+    }
     private var scheduledLanes = 0
+    private var smoothPos = -1L
+    private var lastDrawAt = 0L
     private val fongmi get() = prefs.getBoolean("dmFongmi", false)
     private var status = "未加载"
     private var delay = 0L
+    private var xmlFiles = emptyList<Pair<String, () -> java.io.InputStream>>()
+    private val seriesMatch = video.seriesId?.let { "dmSeries-$it-${video.seasonNumber}" }
     private val season = video.seasonId?.let { "dmSeason-$it" }
     private val item = "dmItem-${video.id}"
-    private val address get() = prefs.getString("dmAddress", "").orEmpty()
+    private val address get() = prefs.getString("dmAddress", services.dandanUrl).orEmpty()
     private val enabled get() = prefs.getBoolean("dmEnabled", false)
     private val keyword = video.seriesName.ifBlank { video.title }
     private var duration = 8000
@@ -178,13 +233,34 @@ internal class DanmakuView(
         opacity = prefs.getInt("dmOpacity", 85)
         reduced = prefs.getBoolean("dmReduced", defaultReduced)
         scheduledLanes = 0
-        paint.setShadowLayer(if (reduced) 1f else 3f, 1f, 1f, Color.BLACK)
+        for (comment in comments) comment.widthPx = -1f
+        invalidate()
+    }
+
+    fun resetClock() {
+        smoothPos = -1L
+        lastDrawAt = 0L
         invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
         if (comments.isEmpty()) return
-        val at = player.currentPosition - delay
+        val now = android.os.SystemClock.elapsedRealtime()
+        val rawPos = player.currentPosition
+        if (player.isPlaying) {
+            if (smoothPos < 0L || lastDrawAt == 0L || kotlin.math.abs(rawPos - smoothPos) > 1000L) {
+                smoothPos = rawPos
+            } else {
+                val dt = (now - lastDrawAt).coerceIn(0L, 120L)
+                val predicted = smoothPos + (dt * player.speed).toLong()
+                smoothPos = predicted + ((rawPos - predicted) * 0.08f).toLong()
+            }
+            lastDrawAt = now
+        } else {
+            smoothPos = rawPos
+            lastDrawAt = now
+        }
+        val at = smoothPos - delay
         val heightPerLine = paint.textSize * 1.35f
         val lanes = (height * area / 100 / heightPerLine).toInt().coerceIn(1, if (reduced) 4 else 16)
         if (scheduledLanes != lanes) {
@@ -200,38 +276,51 @@ internal class DanmakuView(
             }
             scheduledLanes = lanes
         }
+        val shift = maxOf(1f, paint.textSize * 0.05f)
+        val shadowAlpha = opacity * 190 / 100
+        val textAlpha = opacity * 255 / 100
         var i = comments.binarySearch { if (it.time <= at - duration) -1 else 1 }.inv()
         while (i < comments.size && comments[i].time <= at) {
             val comment = comments[i++]
             val lane = comment.lane
             if (lane < 0) continue
             val progress = (at - comment.time).toFloat() / duration
-            val textWidth = paint.measureText(comment.text)
+            val textWidth = if (comment.widthPx >= 0f) comment.widthPx
+                else paint.measureText(comment.text).also { comment.widthPx = it }
             val x = if (comment.mode in 4..5) (width - textWidth) / 2 else width - progress * (width + textWidth)
+            val y = (lane + 1) * heightPerLine
+            paint.color = Color.BLACK
+            paint.alpha = shadowAlpha
+            canvas.drawText(comment.text, x + shift, y + shift, paint)
             paint.color = comment.color
-            paint.alpha = opacity * 255 / 100
-            canvas.drawText(comment.text, x, (lane + 1) * heightPerLine, paint)
+            paint.alpha = textAlpha
+            canvas.drawText(comment.text, x, y, paint)
         }
-        if (player.isPlaying) postInvalidateDelayed(if (reduced) 66 else 32)
+        if (player.isPlaying) postInvalidateDelayed(if (reduced) 33 else 16)
     }
 
     fun stop() {
+        filterJob?.interrupt()
+        filterJob = null
         worker?.interrupt()
         worker = null
+        original = emptyList()
         comments = emptyList()
+        smoothPos = -1L
+        lastDrawAt = 0L
         status = "未加载"
         invalidate()
     }
 
     private fun <T> request(load: (DanmuApi) -> T, success: (T) -> Unit) {
         val base = address
-        if (base.isEmpty()) return configure()
+        if (base.isEmpty()) return connection.configure()
         worker?.interrupt()
         status = "正在加载"
         val task = Thread {
             val taskThread = Thread.currentThread()
             try {
-                val result = load(DanmuApi(base, prefs))
+                val result = load(DanmuApi(base, prefs, services))
                 main.post { if (taskThread === worker) success(result) }
             } catch (error: Exception) {
                 main.post {
@@ -245,16 +334,53 @@ internal class DanmakuView(
         task.start()
     }
 
+    fun localFiles(files: List<Pair<String, () -> java.io.InputStream>>) {
+        xmlFiles = files
+        if (enabled && files.size == 1 && prefs.getBoolean("dmLocal", true)) loadXml(files.first().second)
+    }
+
+    private fun loadXml(open: () -> java.io.InputStream) {
+        worker?.interrupt()
+        worker = Thread {
+            val owner = Thread.currentThread()
+            try {
+                val bytes = open().use { readSubtitleBytes(it) }
+                val parser = android.util.Xml.newPullParser()
+                parser.setFeature(org.xmlpull.v1.XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+                parser.setInput(bytes.inputStream(), null)
+                val rows = mutableListOf<Comment>()
+                while (parser.nextToken() != org.xmlpull.v1.XmlPullParser.END_DOCUMENT) {
+                    if (owner.isInterrupted) return@Thread
+                    if (parser.eventType == org.xmlpull.v1.XmlPullParser.DOCDECL) throw ServerError("不支持带 DTD 的弹幕文件")
+                    if (parser.eventType != org.xmlpull.v1.XmlPullParser.START_TAG || parser.name != "d") continue
+                    val fields = parser.getAttributeValue(null, "p").orEmpty().split(',')
+                    val seconds = fields.first().toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0 } ?: continue
+                    val text = parser.nextText().trim().take(120)
+                    if (text.isEmpty()) continue
+                    rows.add(Comment((seconds * 1000).toLong(), text, fields.getOrNull(1)?.toIntOrNull() ?: 1,
+                        Color.BLACK or (fields.getOrNull(3)?.toIntOrNull() ?: 0xffffff)))
+                    if (rows.size > 100000) throw ServerError("弹幕数量超过十万条")
+                }
+                rows.sortBy { it.time }
+                main.post { if (worker === owner) showComments(rows) }
+            } catch (error: Exception) {
+                main.post { if (worker === owner) information("读取 XML 弹幕失败", failureMessage(error)) }
+            }
+        }.apply { start() }
+    }
+
     private fun match() {
+        if (prefs.getBoolean("dmLocal", true) && xmlFiles.size == 1) return loadXml(xmlFiles.first().second)
         if (fongmi) return loadFongmi(keyword)
         val saved = prefs.getLong(item, 0)
-        val work = season?.let { prefs.getLong(it, 0) } ?: 0L
+        val binding = season?.takeIf { prefs.contains(it) } ?: seriesMatch
+        val work = binding?.let { prefs.getLong(it, 0) } ?: 0L
         when {
             saved > 0 -> loadComments(saved)
             work > 0 -> request({ it.episodes(work) }) { episodes ->
-                val anchor = prefs.getLong("$season-anchor", 0)
+                val anchor = prefs.getLong("$binding-anchor", 0)
                 val start = episodes.indexOfFirst { it.id == anchor }
-                val delta = video.episodeNumber - prefs.getInt("$season-number", 0)
+                val delta = video.episodeNumber - prefs.getInt("$binding-number", 0)
                 val episode = if (start >= 0) episodes.getOrNull(start + delta) else null
                 if (episode != null) loadComments(episode.id) else status = "请手动选择本集"
             }
@@ -279,15 +405,36 @@ internal class DanmakuView(
     }
 
     private fun showComments(result: List<Comment>, save: (() -> Unit)? = null) {
+        filterJob?.interrupt()
+        filterJob = null
         if (result.isEmpty()) {
+            original = emptyList()
+            comments = emptyList()
             status = "本集没有可用弹幕"
             Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
         } else {
             save?.invoke()
             scheduledLanes = 0
-            comments = result
-            status = "${result.size} 条"
-            invalidate()
+            original = result
+            val words = prefs.getStringSet("dmBlocked", emptySet()).orEmpty()
+            val patterns = prefs.getStringSet("dmPatterns", emptySet()).orEmpty().map { Regex(it, RegexOption.IGNORE_CASE) }
+            fun publish(rows: List<Comment>) {
+                comments = rows
+                scheduledLanes = 0
+                smoothPos = -1L
+                lastDrawAt = 0L
+                status = "${comments.size} 条 · 已过滤 ${result.size - comments.size} 条"
+                invalidate()
+            }
+            if (words.isEmpty() && patterns.isEmpty()) return publish(result)
+            filterJob = Thread {
+                val owner = Thread.currentThread()
+                val filtered = result.filterNot { comment ->
+                    if (owner.isInterrupted) return@Thread
+                    words.any { comment.text.contains(it, ignoreCase = true) } || patterns.any { it.containsMatchIn(comment.text) }
+                }
+                main.post { if (filterJob === owner) publish(filtered) }
+            }.apply { start() }
         }
     }
 
@@ -306,18 +453,21 @@ internal class DanmakuView(
                 request({ it.episodes(work.id) }) { episodes ->
                     status = "请选择集数"
                     select(work.title, episodes, { it.title }) { episode ->
-                        fun remember(all: Boolean) {
+                        fun remember(all: Boolean, series: Boolean = false) {
                             loadComments(episode.id) {
                                 val edit = prefs.edit().putBoolean("dmEnabled", true).putLong(item, episode.id)
                                 if (all && season != null) {
                                     edit.putLong(season, work.id).putLong("$season-anchor", episode.id)
                                         .putInt("$season-number", video.episodeNumber)
                                 }
+                                if (series && seriesMatch != null) edit.putLong(seriesMatch, work.id)
+                                    .putLong("$seriesMatch-anchor", episode.id).putInt("$seriesMatch-number", video.episodeNumber)
                                 edit.apply()
                             }
                         }
                         if (season != null && video.episodeNumber > 0) choices(episode.title, listOf(
-                            "只记住本集" to { remember(false) }, "按本集顺序匹配整季" to { remember(true) }))
+                            "只记住本集" to { remember(false) }, "按本集顺序匹配整季" to { remember(true) },
+                            "记住剧集与季号" to { remember(true, true) }))
                         else remember(false)
                     }
                 }
@@ -325,9 +475,121 @@ internal class DanmakuView(
         }
     }
 
-    private fun configure() {
-        choices("选择弹幕接口", listOf("LogVar v2" to { configure(false) }, "FongMi" to { configure(true) },
-            "弹弹Play" to { configure(false, official = true) }))
+    private val connection = DanmakuSettings(prefs, services, choices, input, information, {
+        if (original.isNotEmpty()) showComments(original)
+    }) {
+        stop()
+        if (enabled) match()
+    }
+
+    fun toggleOption() = if (xmlFiles.isNotEmpty()) ("显示弹幕 · ${if (enabled) "开" else "关"}" to {
+        prefs.edit().putBoolean("dmEnabled", !enabled).apply()
+        if (enabled) loadXml(xmlFiles.first().second) else stop()
+    }) else if (address.isNotEmpty()) connection.options()[1] else null
+
+    fun menu() {
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.addAll(connection.options())
+        if (xmlFiles.isNotEmpty()) options[1] = requireNotNull(toggleOption())
+        for ((label, open) in xmlFiles) options.add("同目录弹幕 · $label" to {
+            prefs.edit().putBoolean("dmEnabled", true).apply()
+            loadXml(open)
+        })
+        if (xmlFiles.isNotEmpty()) options.add("优先同目录 XML · ${if (prefs.getBoolean("dmLocal", true)) "开" else "关"}" to {
+            prefs.edit().putBoolean("dmLocal", !prefs.getBoolean("dmLocal", true)).apply()
+            if (enabled) match()
+        })
+        if (address.isNotEmpty()) {
+            fun search(title: String) {
+                if (fongmi) loadFongmi(title) else manual(title)
+            }
+            options.add("按片名查找 · $keyword" to { search(keyword) })
+            options.add("手动搜索" to { input("输入作品名", false) { if (it.isNotEmpty()) search(it) } })
+            if (!fongmi) options.add("清除本集及本季匹配" to {
+                val edit = prefs.edit().remove(item)
+                if (seriesMatch != null) edit.remove(seriesMatch).remove("$seriesMatch-anchor").remove("$seriesMatch-number")
+                if (season != null) edit.remove(season).remove("$season-anchor").remove("$season-number")
+                edit.apply()
+                stop()
+                if (enabled) match()
+            })
+        }
+        options.addAll(PlayerSettings(prefs, choices, ::applyStyle).danmakuStyle(defaultReduced))
+        options.add("时间偏移 · $delay ms" to {
+            choices("弹幕时间偏移", listOf(-5000, -1000, -100, 0, 100, 1000, 5000).map { step ->
+                (if (step == 0) "归零" else "$step ms") to {
+                    delay = if (step == 0) 0L else delay + step
+                    invalidate()
+                }
+            })
+        })
+        choices("弹幕 · $status", options)
+    }
+}
+
+internal class DanmakuSettings(
+    private val prefs: SharedPreferences,
+    private val services: CoveServices,
+    private val choices: (String, List<Pair<String, () -> Unit>>) -> Unit,
+    private val input: (String, Boolean, (String) -> Unit) -> Unit,
+    private val information: (String, String) -> Unit,
+    private val filterChanged: (() -> Unit)? = null,
+    private val changed: () -> Unit
+) {
+    private val address get() = prefs.getString("dmAddress", services.dandanUrl).orEmpty()
+    private val fongmi get() = prefs.getBoolean("dmFongmi", false)
+
+    private fun blocked(key: String = "dmBlocked") = prefs.getStringSet(key, emptySet()).orEmpty()
+
+    private fun editBlocked(key: String = "dmBlocked") {
+        fun save(words: Set<String>) {
+            prefs.edit().putStringSet(key, words).apply()
+            (filterChanged ?: changed)()
+            editBlocked(key)
+        }
+        val label = if (key == "dmPatterns") "正则表达式" else "屏蔽词"
+        choices("弹幕$label（忽略大小写）", listOf("添加$label" to {
+            input("输入$label", false) { value ->
+                if (key == "dmPatterns" && (value.length > 120 || runCatching { Regex(value.trim()) }.isFailure)) {
+                    information("正则表达式无效", "请检查格式，最多 120 个字符")
+                } else if (value.isNotBlank()) save(blocked(key) + value.trim())
+            }
+        }) + blocked(key).sorted().map { word -> "删除 · $word" to { save(blocked(key) - word) } })
+    }
+
+    fun options(): List<Pair<String, () -> Unit>> {
+        val source = when {
+            address.isEmpty() -> "未设置"
+            !prefs.contains("dmAddress") -> "弹弹Play（内置）"
+            fongmi -> "FongMi"
+            !prefs.getString("dmAppId", null).isNullOrEmpty() -> "弹弹Play"
+            else -> "LogVar v2"
+        }
+        val enabled = address.isNotEmpty() && prefs.getBoolean("dmEnabled", false)
+        return listOf("弹幕接口 · $source" to { configure() }, "显示弹幕 · ${if (enabled) "开" else "关"}" to {
+            if (address.isEmpty()) configure() else {
+                prefs.edit().putBoolean("dmEnabled", !prefs.getBoolean("dmEnabled", false)).apply()
+                changed()
+            }
+        }, "弹幕屏蔽词 · ${blocked().size}" to { editBlocked() },
+            "弹幕正则过滤 · ${blocked("dmPatterns").size}" to { editBlocked("dmPatterns") })
+    }
+
+    fun configure() {
+        choices("选择弹幕接口", buildList {
+            if (services.dandanUrl.isNotEmpty()) add("弹弹Play（内置）" to {
+                val edit = prefs.edit().putBoolean("dmEnabled", true)
+                if (prefs.contains("dmAddress")) {
+                    edit.remove("dmAddress").remove("dmFongmi").remove("dmAppId").remove("dmAppSecret").remove("dmEncrypted")
+                    clearMatches(edit)
+                }
+                edit.apply()
+                changed()
+            })
+            add("LogVar v2" to { configure(false) })
+            add("FongMi" to { configure(true) })
+            add("弹弹Play（自定义）" to { configure(false, official = true) })
+        })
     }
 
     private fun configure(useFongmi: Boolean, official: Boolean = false) {
@@ -363,64 +625,17 @@ internal class DanmakuView(
         } catch (error: Exception) {
             return information("弹弹Play", "无法保存授权信息，请检查设备密钥库")
         }
-        stop()
         val edit = prefs.edit().putString("dmAddress", value).putBoolean("dmEnabled", value.isNotEmpty())
             .putBoolean("dmFongmi", useFongmi).putString("dmAppId", id).putString("dmAppSecret", stored)
             .putBoolean("dmEncrypted", encrypted)
-        if (value != address || useFongmi != fongmi || id != prefs.getString("dmAppId", "")) {
-            prefs.all.keys.filter { it.startsWith("dmSeason-") || it.startsWith("dmItem-") }.forEach { edit.remove(it) }
+        if (!prefs.contains("dmAddress") || value != address || useFongmi != fongmi || id != prefs.getString("dmAppId", "")) {
+            clearMatches(edit)
         }
         edit.apply()
-        if (enabled) match()
+        changed()
     }
 
-    fun menu() {
-        val options = mutableListOf<Pair<String, () -> Unit>>()
-        options.add("弹幕接口 · ${Uri.parse(address).host ?: "未设置"}" to ::configure)
-        if (address.isNotEmpty()) {
-            options.add((if (enabled) "关闭弹幕" else "开启弹幕") to {
-                prefs.edit().putBoolean("dmEnabled", !enabled).apply()
-                if (enabled) match() else stop()
-            })
-            fun search(title: String) {
-                if (fongmi) loadFongmi(title) else manual(title)
-            }
-            options.add("按片名查找 · $keyword" to { search(keyword) })
-            options.add("手动搜索" to { input("输入作品名", false) { if (it.isNotEmpty()) search(it) } })
-            if (!fongmi) options.add("清除本集及本季匹配" to {
-                val edit = prefs.edit().remove(item)
-                if (season != null) edit.remove(season).remove("$season-anchor").remove("$season-number")
-                edit.apply()
-                stop()
-                if (enabled) match()
-            })
-        }
-        fun setting(name: String, key: String, values: List<Int>, unit: String) {
-            options.add(name to {
-                choices(name, values.map { value ->
-                    "$value$unit" to {
-                        prefs.edit().putInt(key, value).apply()
-                        applyStyle()
-                    }
-                })
-            })
-        }
-        setting("字号", "dmSize", listOf(14, 18, 20, 24, 30), " dp")
-        setting("不透明度", "dmOpacity", listOf(30, 50, 70, 85, 100), "%")
-        setting("滚动速度 · 穿屏时间", "dmDuration", listOf(4000, 6000, 8000, 10000, 12000), " ms")
-        setting("显示区域", "dmArea", listOf(25, 50, 75, 100), "%")
-        options.add("低负载 · ${if (reduced) "开" else "关"}" to {
-            prefs.edit().putBoolean("dmReduced", !reduced).apply()
-            applyStyle()
-        })
-        options.add("时间偏移 · $delay ms" to {
-            choices("弹幕时间偏移", listOf(-5000, -1000, -100, 0, 100, 1000, 5000).map { step ->
-                (if (step == 0) "归零" else "$step ms") to {
-                    delay = if (step == 0) 0L else delay + step
-                    invalidate()
-                }
-            })
-        })
-        choices("弹幕 · $status", options)
+    private fun clearMatches(edit: SharedPreferences.Editor) {
+        prefs.all.keys.filter { it.startsWith("dmSeries-") || it.startsWith("dmSeason-") || it.startsWith("dmItem-") }.forEach { edit.remove(it) }
     }
 }

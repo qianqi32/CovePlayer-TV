@@ -11,10 +11,18 @@ internal fun SharedPreferences.nativeDecoder(name: String): String {
     return getString("${name.lowercase()}Decoder", previous) ?: previous
 }
 
+internal fun SharedPreferences.jumpSeconds(forward: Boolean) =
+    getInt(if (forward) "seekForward" else "seekBack", getInt("seekSeconds", 10)).coerceIn(1, 600)
+
+internal fun SharedPreferences.skipPolicy(key: String) =
+    getString(key + "Policy", if (getBoolean(key, false)) "自动跳过" else "仅显示跳过按钮")
+
 internal class PlayerSettings(
     private val prefs: SharedPreferences,
     private val choose: (String, List<Pair<String, () -> Unit>>) -> Unit,
-    private val refresh: () -> Unit = {}
+    private val refresh: () -> Unit = {},
+    private val prefetchDefault: Boolean = true,
+    private val bufferPrefs: SharedPreferences = prefs
 ) {
     private fun label(title: String, key: String, default: String): Pair<String, () -> Unit> {
         val selected = prefs.getString(key, default)
@@ -47,36 +55,226 @@ internal class PlayerSettings(
         }
     }
 
-    fun seekStep() = number("快进快退步长", "seekSeconds", 10, " 秒")
-
-    fun advanced(name: String) = when (name) {
-        EXO -> listOf(label("视频解码", "videoDecoder", "自动"), label("音频解码", "audioDecoder", "自动"))
-        "MPV" -> listOf(label("视频解码", "mpvDecoder", prefs.nativeDecoder(name)),
-            number("前向缓存上限", "mpvCacheMiB", 32, " MiB"))
-        "MDK" -> listOf(label("视频解码", "mdkDecoder", prefs.nativeDecoder(name)),
-            number("缓冲时长上限", "mdkBufferSeconds", 4, " 秒"))
-        else -> error("未知内核 $name")
+    fun seekStep(forward: Boolean, input: (String, Boolean, (String) -> Unit) -> Unit,
+                 error: (String, String) -> Unit): Pair<String, () -> Unit> {
+        val title = if (forward) "快进步长" else "快退步长"
+        val current = prefs.jumpSeconds(forward)
+        fun save(value: Int) {
+            prefs.edit().putInt(if (forward) "seekForward" else "seekBack", value).apply()
+            refresh()
+        }
+        return "$title · $current 秒" to {
+            val steps = listOf(1, 5, 10, 15, 20, 30, 60, 90, 120, 300, 600, current).distinct().sorted()
+            choose(title, steps.map { n ->
+                (if (current == n) "✓  $n 秒" else "$n 秒") to { save(n) }
+            } + ("自定义" to {
+                input("$title（1–600 秒）", false) { text ->
+                    val value = text.toIntOrNull()
+                    if (value != null && value in 1..600) save(value) else error(title, "请输入 1 到 600 之间的整数")
+                }
+            }))
+        }
     }
 
-    private fun audioLanguage(): Pair<String, () -> Unit> {
-        val languages = linkedMapOf(null to "自动", "zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语")
-        val current = prefs.getString("audio", null)?.let(::trackLanguage)
-        if (current != null && current !in languages) languages[current] = current
-        return "首选音轨语言 · ${languages[current]}" to {
-            choose("首选音轨语言", languages.map { (code, title) ->
-                (if (current == code) "✓  $title" else title) to {
-                    prefs.edit().putString("audio", code).apply()
+    fun skipPolicies() = listOf("片头" to "skipIntro", "片尾" to "skipCredits").map { (title, key) ->
+        label(title, key + "Policy", checkNotNull(prefs.skipPolicy(key)))
+    }
+
+    fun timeout() = number("控制栏自动隐藏", "hudSeconds", 5, " 秒")
+    fun completion() = label("播放完成阈值", "completion", "原有逻辑")
+
+    fun longPressSpeed(): Pair<String, () -> Unit> {
+        val selected = prefs.getInt("longPressSpeed", 20)
+        return "长按倍速 · ${selected / 10f}×" to {
+            choose("长按倍速", ProfileBackup.numbers.getValue("longPressSpeed").map { value ->
+                (if (value == selected) "✓  ${value / 10f}×" else "${value / 10f}×") to {
+                    prefs.edit().putInt("longPressSpeed", value).apply()
                     refresh()
                 }
             })
         }
     }
 
+    fun resumeBack(): Pair<String, () -> Unit> {
+        val selected = prefs.getInt("resumeBackSeconds", 5)
+        fun labelOf(value: Int) = if (value == 0) "关闭" else "$value 秒"
+        return "续播回退 · ${labelOf(selected)}" to {
+            choose("续播回退", ProfileBackup.numbers.getValue("resumeBackSeconds").map { value ->
+                (if (value == selected) "✓  ${labelOf(value)}" else labelOf(value)) to {
+                    prefs.edit().putInt("resumeBackSeconds", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun adaptiveFrameRate(): Pair<String, () -> Unit> {
+        val selected = RefreshRateMode.read(prefs)
+        return "刷新率匹配 · ${selected.label}" to {
+            val current = RefreshRateMode.read(prefs)
+            choose("刷新率匹配 · Android 6 及以上", RefreshRateMode.entries.map { mode ->
+                val label = if (mode == RefreshRateMode.FORCE) "强制匹配（切换时可能黑屏）" else mode.label
+                (if (mode == current) "✓  $label" else label) to {
+                    prefs.edit().putString("refreshRateMode", mode.name)
+                        .putBoolean("adaptiveFrameRate", mode != RefreshRateMode.OFF).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun audioBoost(): Pair<String, () -> Unit> {
+        val selected = prefs.getInt("audioBoostDb", 0)
+        fun labelOf(value: Int) = if (value == 0) "关闭" else "+$value dB"
+        return "音量增强 · ${labelOf(selected)}" to {
+            choose("音量增强", ProfileBackup.numbers.getValue("audioBoostDb").map { value ->
+                (if (value == selected) "✓  ${labelOf(value)}" else labelOf(value)) to {
+                    prefs.edit().putInt("audioBoostDb", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun audioTunnel(): Pair<String, () -> Unit> {
+        val selected = prefs.getBoolean("audioPassthrough", false)
+        return "ExoPlayer 隧道播放 · ${if (selected) "开启" else "关闭"}" to {
+            val current = prefs.getBoolean("audioPassthrough", false)
+            choose("ExoPlayer 隧道播放", listOf(false, true).map { value ->
+                val label = if (value) "开启" else "关闭"
+                (if (value == current) "✓  $label" else label) to {
+                    prefs.edit().putBoolean("audioPassthrough", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    private fun mpvPassthrough(): Pair<String, () -> Unit> {
+        val selected = prefs.getBoolean("mpvAudioPassthrough", false)
+        return "MPV 功放直通 · ${if (selected) "开启" else "关闭"}" to {
+            choose("MPV 功放直通", listOf(false, true).map { value ->
+                val label = if (value) "开启（可用时采用原始音频）" else "关闭"
+                (if (value == selected) "✓  $label" else label) to {
+                    prefs.edit().putBoolean("mpvAudioPassthrough", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun dolbyVisionMode(): Pair<String, () -> Unit> {
+        val values = linkedMapOf("自动" to "自动", "忽略增强层" to "忽略 DV 增强层", "强制 HDR10" to "优先 HDR10 基础层，必要时转码")
+        val selected = prefs.getString("dolbyVisionMode", "自动")?.takeIf { it in values } ?: "自动"
+        return "Dolby Vision · ${values.getValue(selected)}" to {
+            choose("Dolby Vision 策略", values.map { (value, label) ->
+                (if (value == selected) "✓  $label" else label) to {
+                    prefs.edit().putString("dolbyVisionMode", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun prefetch(): Pair<String, () -> Unit> {
+        val selected = prefs.getBoolean("prefetch", prefetchDefault)
+        return "起播预取 · ${if (selected) "开启" else "关闭"}" to {
+            val current = prefs.getBoolean("prefetch", prefetchDefault)
+            choose("起播预取", listOf(false, true).map { value ->
+                val label = if (value) "开启" else "关闭"
+                (if (value == current) "✓  $label" else label) to {
+                    prefs.edit().putBoolean("prefetch", value).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun advanced(name: String) = when (name) {
+        EXO -> buildList {
+            add(label("视频解码", "videoDecoder", "自动"))
+            if (supportsSoftwareAudio) add(label("音频解码", "audioDecoder", "自动"))
+            val seconds = bufferPrefs.getInt("exoBufferSeconds", 0)
+            fun bufferLabel(value: Int) = if (value == 0) "自动" else "$value 秒"
+            add("前向缓冲时长 · ${bufferLabel(seconds)}" to {
+                choose("ExoPlayer 前向缓冲时长", ProfileBackup.numbers.getValue("exoBufferSeconds").map { value ->
+                    (if (value == seconds) "✓  ${bufferLabel(value)}" else bufferLabel(value)) to {
+                        bufferPrefs.edit().putInt("exoBufferSeconds", value).apply()
+                        refresh()
+                    }
+                })
+            })
+        }
+        "MPV" -> listOf(label("ASS 样式覆盖", "assOverride", "原样"), label("视频解码", "mpvDecoder", prefs.nativeDecoder(name)), mpvPassthrough(),
+            label("画面增强（SDR）", "mpvShader", "关闭"),
+            number("前向缓存上限", "mpvCacheMiB", 32, " MiB"))
+        "MDK" -> listOf(label("视频解码", "mdkDecoder", prefs.nativeDecoder(name)),
+            number("缓冲时长上限", "mdkBufferSeconds", 4, " 秒"))
+        else -> error("未知内核 $name")
+    }
+
+    private fun language(subtitles: Boolean): Pair<String, () -> Unit> {
+        val languages = linkedMapOf(null to "自动", "zh" to "中文", "en" to "英语", "ja" to "日语", "ko" to "韩语")
+        val key = if (subtitles) "text" else "audio"
+        val label = if (subtitles) "首选字幕语言" else "首选音轨语言"
+        val current = prefs.getString(key, null)?.let(::trackLanguage)
+        if (current != null && current !in languages) languages[current] = current
+        return "$label · ${languages[current]}" to {
+            choose(label, languages.map { (code, title) ->
+                (if (current == code) "✓  $title" else title) to {
+                    val edit = prefs.edit().putString(key, code)
+                    if (subtitles) edit.remove("disabled").remove("text-label")
+                    edit.apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
+    fun subtitleStyle(filesDir: java.io.File): List<Pair<String, () -> Unit>> {
+        val fonts = listOf("系统默认" to null) + java.io.File(filesDir,
+            "subtitle-fonts").listFiles().orEmpty().filter { it.isFile && it.extension.lowercase() in setOf("ttf", "otf", "ttc") }
+            .sortedBy { it.name.lowercase() }.map { it.name to it.name }
+        val selected = prefs.getString("subtitleFont", null)
+        val fontChoice = "字体 · ${selected ?: "系统默认"}" to {
+            choose("字幕字体", fonts.map { (label, value) ->
+                (if (value == selected) "✓  $label" else label) to {
+                    prefs.edit().putString("subtitleFont", value).apply()
+                    refresh()
+                }
+            })
+        }
+        return listOf(label("字号", "size", "标准"), label("颜色", "color", "白色"),
+            label("位置", "position", "底部"), fontChoice)
+    }
+
+    fun chineseSubs() = label("外挂字幕简繁转换（重新加载生效）", "chineseSubs", "保留原文")
+
+    fun subtitles(filesDir: java.io.File): List<Pair<String, () -> Unit>> {
+        val disabled = prefs.getBoolean("disabled", false)
+        val toggle = "内置字幕 · ${if (disabled) "关" else "开"}" to {
+            prefs.edit().putBoolean("disabled", !disabled).apply()
+            refresh()
+        }
+        return listOf(toggle, language(subtitles = true), chineseSubs()) + subtitleStyle(filesDir)
+    }
+
+    fun danmakuStyle(defaultReduced: Boolean): List<Pair<String, () -> Unit>> {
+        val reduced = prefs.getBoolean("dmReduced", defaultReduced)
+        return listOf(number("字号", "dmSize", 20, " dp"), number("不透明度", "dmOpacity", 85, "%"),
+            number("穿屏时间", "dmDuration", 8000, " ms"), number("显示区域", "dmArea", 50, "%"),
+            "低负载模式 · ${if (reduced) "开" else "关"}" to {
+                prefs.edit().putBoolean("dmReduced", !reduced).apply()
+                refresh()
+            })
+    }
+
     fun groups(): List<SettingsGroup> = listOf(
-        "音频" to listOf(audioLanguage()),
-        "画面" to listOf(label("画面比例", "resize", "适应屏幕")),
-        "字幕" to listOf(label("大小", "size", "标准"), label("颜色", "color", "白色"), label("位置", "position", "底部")),
-        "弹幕" to listOf(number("字号", "dmSize", 20, " dp"), number("不透明度", "dmOpacity", 85, "%"),
-            number("穿屏时间", "dmDuration", 8000, " ms"), number("显示区域", "dmArea", 50, "%"))
+        "音频" to buildList {
+            add(language(subtitles = false))
+            if (android.os.Build.VERSION.SDK_INT >= 19) add(audioBoost())
+            add(audioTunnel())
+        },
+        "画面" to listOf(label("画面比例", "resize", "适应屏幕"), dolbyVisionMode(), prefetch()),
     ) + kernels.map { "$it 高级设置" to advanced(it) }
 }

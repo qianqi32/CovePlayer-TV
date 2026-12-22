@@ -5,51 +5,68 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.tv.material3.*
 import coil.ImageLoader
+import coil.disk.DiskCache
 
-class MainActivity : ComponentActivity() {
+class MainActivity : ComponentActivity(), AggregatePresenter {
+    private var aggregate by mutableStateOf<(@Composable () -> Unit)?>(null)
+    override fun presentAggregate(title: String, rows: List<AggregateCard>, scale: Double) {
+        aggregate = { AggregateScreen(title, rows, scale) { aggregate = null } }
+    }
     private lateinit var browser: Browser
     private var library by mutableStateOf<Library?>(null)
+    private var adding by mutableStateOf(false)
     private var status by mutableStateOf("")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        browser = Browser(this, { false }) { next, message ->
+        browser = Browser(this, { false }, GoogleCastSender(this), fullScreenSearch = true) { next, message ->
             library = next
+            adding = browser.addingServer
             status = message
         }
         browser.restore()
         setContent {
+            val input = androidx.compose.ui.platform.LocalInputModeManager.current
             val current = library
-            MaterialTheme(colorScheme = darkColorScheme(primary = accent, surface = Color(0xFF10151E),
-                surfaceVariant = Color(0xFF233140), onSurface = Color(0xFFECF3FA),
-                onSurfaceVariant = Color(0xFFD5DFEA), onPrimary = Color(0xFF09242A))) {
+            LaunchedEffect(current) { input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
+            MaterialTheme(colorScheme = darkColorScheme(primary = accent, surface = TvColors.Surface,
+                surfaceVariant = TvColors.SurfaceRaised, onSurface = TvColors.Text,
+                onSurfaceVariant = TvColors.TextSecondary, onPrimary = TvColors.OnPrimary)) {
                 Box(Modifier.fillMaxSize().background(ink).safeDrawingPadding(), contentAlignment = Alignment.Center) {
-                    if (current == null) {
-                        if (!browser.restoring) BoxWithConstraints(Modifier.fillMaxSize()) {
-                            val density = androidx.compose.ui.unit.Density(constraints.maxWidth / 960f)
-                            CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides density) { Login(browser) }
+                    if (current == null || adding) {
+                        if (!browser.restoring) {
+                            BackHandler { browser.back() }
+                            TvViewport { Login(browser, adding, status) }
                         }
                     } else {
                         BackHandler { browser.back() }
                         Catalog(current, browser)
                     }
-                    if (status.isNotEmpty()) Text(status, color = accent, fontSize = 15.sp,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp)
-                            .background(Color(0xF3213345), RoundedCornerShape(20.dp)).padding(18.dp, 9.dp))
+                    aggregate?.invoke()
+                    if (status.isNotEmpty() && (browser.restoring || current != null && !adding)) Text(
+                        status,
+                        color = TvColors.Text,
+                        fontSize = 14.sp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(18.dp)
+                            .background(TvColors.OverlayElevated, TvShapes.Pill)
+                            .border(1.dp, TvColors.Outline, TvShapes.Pill)
+                            .padding(horizontal = 18.dp, vertical = 8.dp)
+                    )
                 }
             }
         }
@@ -66,7 +83,12 @@ class MainActivity : ComponentActivity() {
         browser.start()
     }
 
+    override fun onUserLeaveHint() {
+        if (!browser.enterPictureInPicture()) super.onUserLeaveHint()
+    }
+
     override fun onStop() {
+        aggregate = null
         browser.stop()
         super.onStop()
     }
@@ -77,15 +99,23 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal val accent = Color(0xFF81E5D2)
-internal val ink = Color(0xFF080F18)
+internal val accent = TvColors.Primary
+internal val ink = TvColors.Background
 
 @Composable
 private fun Catalog(library: Library, browser: Browser) {
     val context = LocalContext.current
     val reduced = browser.reduceEffects
-    val loader = remember(library.images) { ImageLoader.Builder(context).okHttpClient(library.images)
-        .diskCache(null).build() }
+    val loader = remember(library.images) {
+        ImageLoader.Builder(context).okHttpClient(library.images)
+            .diskCache {
+                DiskCache.Builder()
+                    .directory(context.cacheDir.resolve("poster-images"))
+                    .maxSizeBytes(64L * 1024 * 1024)
+                    .build()
+            }
+            .build()
+    }
     DisposableEffect(loader) { onDispose { loader.shutdown() } }
     val homeState = remember(library.server, library.cache.clearGeneration) { HomeState() }
     val details = key(library.server) { androidx.compose.runtime.saveable.rememberSaveableStateHolder() }
@@ -97,30 +127,28 @@ private fun Catalog(library: Library, browser: Browser) {
         return
     }
     val q = library.query
-    if (q.resources) {
-        ResourceScreen(library, browser, loader)
-        return
-    }
-    if (q.folderPicker) {
-        MediaFolderScreen(library, browser, loader)
-        return
-    }
     if (q.home) {
         key(library) { HomeScreen(library, browser, loader, homeState, reduced) }
         return
     }
+    if (q.searchPage) {
+        details.SaveableStateProvider("page:search") {
+            TvViewport(backdrop = Brush.verticalGradient(listOf(TvColors.BackgroundRaised, TvColors.Background))) {
+                SearchScreen(library, browser, loader)
+            }
+        }
+        return
+    }
     key(library) {
-        BoxWithConstraints(Modifier.fillMaxSize().background(Brush.verticalGradient(
-            listOf(Color(0xFF182731), Color(0xFF0B1117)), endY = 680f))) {
-            val density = androidx.compose.ui.unit.Density(constraints.maxWidth / 960f,
-                androidx.compose.ui.platform.LocalDensity.current.fontScale)
-            CompositionLocalProvider(androidx.compose.ui.platform.LocalDensity provides density) {
-                if (q.settings) {
-                    Column {
-                        HomeNavigation(library, loader, browser, remember { FocusRequester() }) {}
-                        Settings(library, browser)
-                    }
-                } else LibraryScreen(library, browser, loader)
+        TvViewport(backdrop = Brush.verticalGradient(listOf(TvColors.BackgroundRaised, TvColors.Background))) {
+            when {
+                q.resources -> ResourceScreen(library, browser, loader, homeState.artwork)
+                q.folderPicker -> MediaFolderScreen(library, browser, loader)
+                q.settings -> Column(Modifier.fillMaxSize()) {
+                    HomeNavigation(library, loader, browser, remember { FocusRequester() }) {}
+                    Settings(library, browser)
+                }
+                else -> LibraryScreen(library, browser, loader)
             }
         }
     }

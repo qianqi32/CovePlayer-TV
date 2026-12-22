@@ -1,0 +1,29 @@
+// 使用与 Android 工程相同的 NDK。产物留在构建目录，不提交预编译库。
+def output = layout.buildDirectory.dir('generated/mihomo')
+android.sourceSets.main.jniLibs.srcDir(output.get().asFile)
+def windows = System.getProperty('os.name').startsWith('Windows')
+def host = windows ? 'windows-x86_64' : (System.getProperty('os.name').startsWith('Mac') ? 'darwin-x86_64' : 'linux-x86_64')
+def sdk = androidComponents.sdkComponents.sdkDirectory
+['arm64-v8a':['arm64','aarch64'], 'armeabi-v7a':['arm','armv7a'], 'x86':['386','i686'], 'x86_64':['amd64','x86_64']].each { abi, pair ->
+    def compile = tasks.register("buildMihomo_${abi}", Exec) {
+        workingDir file('mihomo')
+        inputs.dir(file('mihomo'))
+        def library = output.get().file("$abi/libcovemeta.so").asFile
+        outputs.file(library)
+        onlyIf { android.defaultConfig.ndk.abiFilters.empty || android.defaultConfig.ndk.abiFilters.contains(abi) }
+        doFirst {
+            library.parentFile.mkdirs()
+            def triple = pair[1] + '-linux-android' + (abi == 'armeabi-v7a' ? 'eabi' : '')
+            def cc = sdk.get().file("ndk/${android.ndkVersion}/toolchains/llvm/prebuilt/$host/bin/${triple}23-clang" + (windows ? '.cmd' : '')).asFile
+            environment 'CC', cc.absolutePath
+            environment 'CGO_ENABLED', '1'
+            environment 'GOOS', 'android'
+            environment 'GOARCH', pair[0]
+            if (abi == 'armeabi-v7a') environment 'GOARM', '7'
+            if (gradle.startParameter.offline) environment 'GOPROXY', 'off'
+        }
+        commandLine 'go','build','-mod=readonly','-p','4','-trimpath','-buildmode=c-shared',
+            '-ldflags=-s -w -extldflags=-Wl,-z,max-page-size=16384','-o',library.absolutePath,'.'
+    }
+    tasks.matching { it.name.startsWith('merge') && it.name.endsWith('JniLibFolders') }.configureEach { dependsOn compile }
+}

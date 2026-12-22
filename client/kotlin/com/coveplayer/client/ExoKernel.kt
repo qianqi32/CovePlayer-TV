@@ -2,42 +2,150 @@ package com.coveplayer.client
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.media.AudioManager
+import android.media.AudioDeviceInfo
+import android.media.AudioDeviceCallback
+import android.view.SurfaceView
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.util.TimestampAdjuster
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.exoplayer.source.ClippingMediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.ui.PlayerView
 import com.coveplayer.core.Stream
 
-internal class ExoKernel(context: Context, private val stream: Stream, data: DataSource.Factory,
-                         private val prefs: SharedPreferences, decoderPrefs: SharedPreferences) : PlaybackKernel(EXO) {
+internal data class ExoAudioOutput(val passthrough: Boolean, val tunneling: Boolean)
+
+internal open class FilteredAudioSink(sink: AudioSink, private val pcmOnly: () -> Boolean) : ForwardingAudioSink(sink) {
+    override fun supportsFormat(format: Format) = getFormatSupport(format) != AudioSink.SINK_FORMAT_UNSUPPORTED
+
+    override fun getFormatSupport(format: Format): Int =
+        if (pcmOnly() && format.sampleMimeType != MimeTypes.AUDIO_RAW) AudioSink.SINK_FORMAT_UNSUPPORTED
+        else super.getFormatSupport(format)
+}
+
+internal class ExoKernel(context: Context, private val stream: Stream, private val data: DataSource.Factory,
+                         private val prefs: SharedPreferences, private val decoderPrefs: SharedPreferences,
+                         private val bluRay: BluRayTitle? = null,
+                         bufferSeconds: Int = 0, forceSoftware: Boolean = false) : PlaybackKernel(EXO) {
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private val lowMemory = context.reducedMemory()
+    private val bufferMaxMs = when {
+        bufferSeconds in 6..60 -> bufferSeconds * 1000
+        lowMemory -> 18_000
+        else -> null
+    }
+    private val tunnelRequested = decoderPrefs.getBoolean("audioPassthrough", false)
+    // 隧道播放需要编码音频输出设备。功放或 HDMI 断开时直接退回普通解码，
+    // 避免 ExoPlayer 继续向不存在的隧道输出提交音频轨道。
+    private var tunnelFailed = false
+    @Volatile private var tunnelPlayback = tunnelRequested && audioManager.hasEncodedAudioOutput()
+    private var requestedSpeed = 1f
+    private var audioOutput: ExoAudioOutput? = null
+    private val restrictAudioProcessing get() = tunnelPlayback || audioOutput?.passthrough == true
+    private val audioDeviceCallback = if (android.os.Build.VERSION.SDK_INT >= 23) {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
+                updateTunnelOutput(false)
+            }
+            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
+                updateTunnelOutput(true)
+            }
+        }
+    } else null
+
+    private fun updateTunnelOutput(showFallback: Boolean) {
+        val available = tunnelRequested && !tunnelFailed && audioManager.hasEncodedAudioOutput()
+        if (available == tunnelPlayback) {
+            changed()
+            return
+        }
+        tunnelPlayback = available
+        trackSelector.setParameters(
+            trackSelector.buildUponParameters().setTunnelingEnabled(available).build()
+        )
+        updateAudioProcessing()
+        if (!available && showFallback) {
+            android.widget.Toast.makeText(view.context, "音频输出已断开，已切换普通解码",
+                android.widget.Toast.LENGTH_SHORT).show()
+        }
+        changed()
+    }
+
+    private fun updateAudioProcessing() {
+        player.setPlaybackSpeed(if (restrictAudioProcessing) 1f else requestedSpeed)
+        if (restrictAudioProcessing) {
+            runCatching { enhancer?.release() }
+            enhancer = null
+        } else {
+            applyAudioBoost()
+        }
+    }
     private val player: ExoPlayer
+    private lateinit var trackSelector: androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+    // 只有所有片段都有可信 IN/OUT 时才启用整标题时间线，避免缺少 CLPI 时把未知时长折算成负偏移。
+    private val segmentOffsets = bluRay?.segments?.takeIf { segments ->
+        segments.isNotEmpty() && segments.all { it.endUs != null && it.endUs!! > it.startUs }
+    }?.let { segments ->
+        segments.runningFold(0L) { total, segment -> total + (segment.endUs!! - segment.startUs) }
+            .map { it / 1000 }
+    }.orEmpty()
+    private val titleDuration = segmentOffsets.lastOrNull()?.takeIf { it > 0 }
     override val view = PlayerView(context).apply {
         useController = false
-        setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
     }
     override val subtitles get() = view.subtitleView
-    override val currentPosition get() = player.currentPosition
-    override val duration get() = player.duration
-    override val bufferedPosition get() = player.bufferedPosition
+    override val videoSurfaceView get() = view.videoSurfaceView as? SurfaceView
+    override val frameRate get() = player.videoFormat?.frameRate ?: 0f
+    override val videoHeight get() = player.videoFormat?.height?.coerceAtLeast(0) ?: 0
+    override val currentPosition get() = titlePosition(player.currentPosition)
+    override val duration get() = titleDuration ?: player.duration
+    override val bufferedPosition get() = titlePosition(player.bufferedPosition)
     override val playbackState get() = player.playbackState
     override val playWhenReady get() = player.playWhenReady
     override val isPlaying get() = player.isPlaying
     override val isCurrentMediaItemSeekable get() = player.isCurrentMediaItemSeekable
+    override val supportsAudioBoost get() = android.os.Build.VERSION.SDK_INT >= 19 && !restrictAudioProcessing
+    override var audioBoostDb = 0
+        private set
+    private var audioSessionId = C.AUDIO_SESSION_ID_UNSET
+    private var enhancer: android.media.audiofx.LoudnessEnhancer? = null
+
+    private fun titlePosition(position: Long): Long {
+        if (titleDuration == null) return position
+        val index = player.currentMediaItemIndex.coerceIn(0, segmentOffsets.lastIndex - 1)
+        return (segmentOffsets[index] + position).coerceIn(segmentOffsets[index], segmentOffsets[index + 1])
+    }
+
+    private fun segmentAt(position: Long): Pair<Int, Long> {
+        val at = position.coerceIn(0, checkNotNull(titleDuration))
+        val index = segmentOffsets.indexOfLast { it <= at }.coerceAtMost(segmentOffsets.lastIndex - 1)
+        return index to at - segmentOffsets[index]
+    }
 
     init {
-        val videoDecoder = decoderPrefs.getString("videoDecoder", "自动")
+        val videoDecoder = if (forceSoftware) "软件优先" else decoderPrefs.getString("videoDecoder", "自动")
         val audioDecoder = decoderPrefs.getString("audioDecoder", "自动")
-        val factory = renderers(context, audioDecoder == "软件优先").setEnableDecoderFallback(true)
+        val factory = renderers(context, audioDecoder == "软件优先", { tunnelPlayback }, ::reportAudioOutput)
+            .setEnableDecoderFallback(true)
             .setMediaCodecSelector { mime, secure, tunneling ->
                 val codecs = MediaCodecSelector.DEFAULT.getDecoderInfos(mime, secure, tunneling)
                 val preference = if (mime.startsWith("audio/")) audioDecoder else videoDecoder
@@ -48,24 +156,65 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
                 }
             }
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-        if (context.reducedMemory()) {
-            loadControl.setBufferDurationsMs(6000, 18000, 1500, 3000)
-                .setTargetBufferBytes(16 * 1024 * 1024)
+        bufferMaxMs?.let { loadControl.setBufferDurationsMs(6000, it, 1500, 3000) }
+        if (lowMemory) {
+            loadControl.setTargetBufferBytes(16 * 1024 * 1024)
                 .setPrioritizeTimeOverSizeThresholds(false)
         }
+        val audioAttrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build()
+        trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
+            setParameters(buildUponParameters().setTunnelingEnabled(tunnelPlayback).build())
+        }
         player = ExoPlayer.Builder(context, factory)
+            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+            .setTrackSelector(trackSelector)
             .setLoadControl(loadControl.build())
-            .setMediaSourceFactory(mediaSources(data))
-            .setAudioAttributes(AudioAttributes.DEFAULT, true)
+            .setMediaSourceFactory(mediaSources(data, stream.dolbyVisionBaseLayer))
+            .setAudioAttributes(audioAttrs, true)
             .build()
         view.player = player
     }
 
+    private var lastFrames = -1
+    private var lastFramePosition = 0L
+    fun stalled(): Boolean {
+        val counters = player.videoDecoderCounters ?: return false
+        counters.ensureUpdated()
+        val frames = counters.renderedOutputBufferCount
+        val at = currentPosition
+        if (!isPlaying || tunnelPlayback || videoHeight == 0 || !view.isShown ||
+            videoDecoder == null || frames != lastFrames || at < lastFramePosition || frames == 0) {
+            lastFrames = frames
+            lastFramePosition = at
+            return false
+        }
+        return at - lastFramePosition >= 8000L
+    }
+
     private var videoDecoder: String? = null
+    private var firstVideoFrameRendered = false
+    @Volatile private var decoderColorTransfer: Int? = null
     private var audioDecoder: String? = null
 
     init {
+        if (android.os.Build.VERSION.SDK_INT >= 23) {
+            audioDeviceCallback?.let { audioManager.registerAudioDeviceCallback(it, null) }
+        }
+        player.setVideoFrameMetadataListener { _, _, _, mediaFormat ->
+            decoderColorTransfer = mediaFormat?.let {
+                if (it.containsKey(android.media.MediaFormat.KEY_COLOR_TRANSFER))
+                    it.getInteger(android.media.MediaFormat.KEY_COLOR_TRANSFER) else null
+            }
+        }
         player.addAnalyticsListener(object : AnalyticsListener {
+            override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                firstVideoFrameRendered = true
+            }
+
+
             override fun onVideoDecoderInitialized(eventTime: AnalyticsListener.EventTime, decoderName: String,
                                                    initializedTimestampMs: Long, initializationDurationMs: Long) {
                 videoDecoder = decoderName
@@ -77,13 +226,63 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
             }
 
             override fun onVideoDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
-                if (videoDecoder == decoderName) videoDecoder = null
+                if (videoDecoder == decoderName) {
+                    videoDecoder = null
+                    firstVideoFrameRendered = false
+                    decoderColorTransfer = null
+                }
             }
 
             override fun onAudioDecoderReleased(eventTime: AnalyticsListener.EventTime, decoderName: String) {
                 if (audioDecoder == decoderName) audioDecoder = null
             }
+
+            override fun onAudioSessionIdChanged(eventTime: AnalyticsListener.EventTime, sessionId: Int) {
+                if (audioSessionId != sessionId) {
+                    audioSessionId = sessionId
+                    runCatching { enhancer?.release() }
+                    enhancer = null
+                    applyAudioBoost()
+                }
+            }
+
+            override fun onVideoInputFormatChanged(eventTime: AnalyticsListener.EventTime,
+                                                   format: androidx.media3.common.Format,
+                                                   decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                view.post { if (view.player === player) changed() }
+            }
         })
+        observeExoAudioOutput(player, ::reportAudioOutput)
+    }
+
+    private fun reportAudioOutput(output: ExoAudioOutput?) {
+        view.post {
+            if (view.player !== player || output == audioOutput) return@post
+            audioOutput = output
+            updateAudioProcessing()
+            changed()
+        }
+    }
+
+    private fun applyAudioBoost() {
+        if (restrictAudioProcessing) return
+        if (android.os.Build.VERSION.SDK_INT < 19) return
+        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId == 0) return
+        if (audioBoostDb <= 0 && enhancer == null) return
+        runCatching {
+            val effect = enhancer ?: android.media.audiofx.LoudnessEnhancer(audioSessionId).also { enhancer = it }
+            effect.setTargetGain(audioBoostDb.coerceIn(0, 15) * 100)
+            effect.enabled = audioBoostDb > 0
+        }
+    }
+
+    override fun setAudioBoost(db: Int) {
+        audioBoostDb = db.coerceIn(0, 15)
+        applyAudioBoost()
+    }
+
+    override fun setFastSeek(fast: Boolean) {
+        player.setSeekParameters(if (fast) SeekParameters.CLOSEST_SYNC else SeekParameters.DEFAULT)
     }
 
     private fun restoreTracks() {
@@ -100,16 +299,56 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
         } else if (stream.subtitle == -1) {
             settings.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         }
+        // 蓝光每个 M2TS 都会重新建立轨道组。语言相同的音轨或 PGS 可能有多条，
+        // 先按用户上次选中的完整显示名恢复，找不到时才让 Media3 按语言选择。
+        fun restoreLabel(type: Int, key: String) {
+            val label = prefs.getString(key, null) ?: return
+            val selected = tracks(type).indexOfFirst { it.label == label }
+            val (group, index) = supported(type).getOrNull(selected) ?: return
+            settings.setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+        }
+        restoreLabel(C.TRACK_TYPE_AUDIO, "audio-label")
+        if (!prefs.getBoolean("disabled", false)) restoreLabel(C.TRACK_TYPE_TEXT, "text-label")
         player.trackSelectionParameters = settings.build()
     }
 
     override fun start(position: Long, play: Boolean) {
         restoreTracks()
+        val item = MediaItem.Builder().setUri(stream.url)
+        if (stream.hls) item.setMimeType(MimeTypes.APPLICATION_M3U8)
+        val factory = mediaSources(data, stream.dolbyVisionBaseLayer)
+        val discSources = bluRay?.let { title ->
+            title.segments.map { segment ->
+                val segmentExtractors = ExtractorsFactory {
+                    val clock = TimestampAdjuster(0)
+                    val extractor = bluRayTsExtractor(clock, segment.subtitleLanguages)
+                    arrayOf(segment.access?.let { BluRayTsExtractor(it, clock, extractor) } ?: extractor)
+                }
+                val ts = ProgressiveMediaSource.Factory(
+                    { M2tsDataSource(data.createDataSource(), segment) }, segmentExtractors)
+                val source = ts.createMediaSource(MediaItem.Builder().setUri(segment.uri)
+                    .setMimeType(MimeTypes.VIDEO_MP2T).build())
+                val end = segment.endUs
+                if (end == null) source else ClippingMediaSource(source, segment.startUs, end)
+            }
+        }.orEmpty()
+        val externalSources = if (discSources.isEmpty() && !stream.hls &&
+            stream.method in setOf("DirectPlay", "DirectStream")) {
+            stream.externalAudios.map { audio ->
+                factory.createMediaSource(MediaItem.Builder().setUri(audio.url).build())
+            }
+        } else emptyList()
+        var merged = externalSources.isNotEmpty()
         player.addListener(object : Player.Listener {
-            private var initialized = false
+            private var tracksItem = -1
             override fun onTracksChanged(tracks: Tracks) {
-                if (!initialized && tracks.groups.isNotEmpty()) {
-                    initialized = true
+                val itemIndex = if (bluRay != null) player.currentMediaItemIndex else 0
+                if (tracksItem != itemIndex && tracks.groups.isNotEmpty()) {
+                    tracksItem = itemIndex
+                    // 每个 M2TS 片段都有独立的轨道组。切换片段后，旧的
+                    // TrackSelectionOverride 不能跨 MediaItem 复用，重新应用
+                    // 语言偏好，避免多音轨或 PGS 字幕在片段边界回到默认轨道。
+                    if (bluRay != null && player.playbackState != Player.STATE_IDLE) restoreTracks()
                     tracksReady()
                 }
             }
@@ -117,6 +356,27 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
             override fun onEvents(player: Player, events: Player.Events) = changed()
 
             override fun onPlayerError(error: PlaybackException) {
+                if (tunnelPlayback && (error.errorCode in PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..
+                        PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED ||
+                        error.errorCode == PlaybackException.ERROR_CODE_AUDIO_TRACK_WRITE_FAILED)) {
+                    tunnelFailed = true
+                    updateTunnelOutput(false)
+                    android.widget.Toast.makeText(view.context, "隧道播放失败，正在改用普通解码",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                    player.prepare()
+                    return
+                }
+                if (merged) {
+                    merged = false
+                    tracksItem = -1
+                    val at = player.currentPosition
+                    android.widget.Toast.makeText(view.context, "外挂音轨不可用，已恢复内置音轨",
+                        android.widget.Toast.LENGTH_SHORT).show()
+                    player.setMediaSource(factory.createMediaSource(item.build()), at)
+                    player.prepare()
+                    return
+                }
                 val causes = generateSequence<Throwable>(error) { it.cause }
                 val response = causes.filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
                 val message = when {
@@ -127,17 +387,29 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
                 failed(message)
             }
         })
-        val item = MediaItem.Builder().setUri(stream.url)
-        if (stream.hls) item.setMimeType(MimeTypes.APPLICATION_M3U8)
-        player.setMediaItem(item.build(), position)
+        if (discSources.isNotEmpty()) {
+            val (index, at) = if (titleDuration != null) segmentAt(position) else 0 to position
+            player.setMediaSources(discSources, index, at)
+        } else {
+            val source = factory.createMediaSource(item.build())
+            val mergedSource = if (merged) MergingMediaSource(source, *externalSources.toTypedArray()) else source
+            player.setMediaSource(mergedSource, position)
+        }
         player.playWhenReady = play
         player.prepare()
     }
 
     override fun setPlaying(play: Boolean) { player.playWhenReady = play }
-    override fun seekTo(position: Long) = player.seekTo(position)
+    override fun seekTo(position: Long) {
+        lastFrames = -1
+        if (titleDuration != null) {
+            val (index, at) = segmentAt(position)
+            player.seekTo(index, at)
+        } else player.seekTo(position)
+    }
     override fun configure(speed: Float, resize: Int, size: Float, margin: Float, color: Int) {
-        player.setPlaybackSpeed(speed)
+        requestedSpeed = speed
+        player.setPlaybackSpeed(if (restrictAudioProcessing) 1f else speed)
         view.resizeMode = resize
     }
 
@@ -145,9 +417,37 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
         (0 until group.length).filter { group.isTrackSupported(it) }.map { group to it }
     }
 
+    private fun formatCodecName(mime: String?): String? = when (mime?.lowercase()) {
+        null, "" -> null
+        "video/hevc" -> "HEVC"
+        "video/avc" -> "H.264"
+        "video/av01" -> "AV1"
+        "video/dolby-vision" -> "Dolby Vision"
+        "audio/true-hd" -> "TrueHD"
+        "audio/eac3-joc" -> "E-AC-3 Atmos"
+        "audio/eac3" -> "E-AC-3"
+        "audio/ac3" -> "AC-3"
+        "audio/vnd.dts.hd" -> "DTS-HD"
+        "audio/vnd.dts" -> "DTS"
+        "audio/flac" -> "FLAC"
+        "audio/mp4a-latm" -> "AAC"
+        "application/pgs" -> "PGS"
+        "application/vobsub" -> "VobSub"
+        "text/x-ssa" -> "ASS/SSA"
+        "application/x-subrip" -> "SRT"
+        else -> mime.substringAfter('/').uppercase()
+    }
+
+    private fun dolbyVisionProfile(format: androidx.media3.common.Format): String? {
+        val codec = format.codecs.orEmpty().lowercase()
+        val profile = Regex("""dv(?:he|h1)\.(\d+)""").find(codec)?.groupValues?.getOrNull(1)
+        return profile?.let { "Profile $it" } ?: format.sampleMimeType?.takeIf { it == MimeTypes.VIDEO_DOLBY_VISION }?.let { "Profile 未知" }
+    }
+
     override val videoTags get() = player.videoFormat?.let { format ->
         buildList {
-            format.sampleMimeType?.substringAfter('/')?.let { add(it.uppercase()) }
+            formatCodecName(format.sampleMimeType)?.let { add(it) }
+            dolbyVisionProfile(format)?.let { add("Dolby Vision $it") }
             if (format.height > 0) add("${format.height}P")
             if (format.frameRate > 0) add("%.2f FPS".format(format.frameRate))
             if (format.bitrate > 0) add("%.1f Mbps".format(format.bitrate / 1000000f))
@@ -156,7 +456,7 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
 
     override fun tracks(type: Int) = supported(type).map { (group, index) ->
         val format = group.getTrackFormat(index)
-        val name = listOfNotNull(format.label, format.language, format.sampleMimeType?.substringAfter('/'),
+        val name = listOfNotNull(format.label, format.language, formatCodecName(format.sampleMimeType),
             format.channelCount.takeIf { it > 0 }?.let { "$it 声道" },
             format.sampleRate.takeIf { it > 0 }?.let { "$it Hz" },
             format.bitrate.takeIf { it >= 1000 }?.let { "${it / 1000} kbps" })
@@ -173,7 +473,51 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
         player.trackSelectionParameters = settings.build()
     }
 
+    override fun osdInfo() = buildString {
+        player.videoFormat?.let { f ->
+            appendLine("媒体规格  " + videoTags.joinToString("  "))
+            if (f.width > 0 && f.height > 0) appendLine("${f.width} × ${f.height}")
+            videoDecoder?.let { appendLine("解码器  $it") }
+            if (decoderColorTransfer != null) appendLine(when (decoderColorTransfer) {
+                6 -> "解码输出  PQ"
+                7 -> "解码输出  HLG"
+                3 -> "解码输出  SDR"
+                else -> "解码色彩传递编号  $decoderColorTransfer"
+            })
+            player.videoDecoderCounters?.let { appendLine("已渲染 ${it.renderedOutputBufferCount} 帧   丢帧 ${it.droppedBufferCount}") }
+        }
+        player.audioFormat?.let { f ->
+            append(f.codecs ?: f.sampleMimeType.orEmpty())
+            if (f.channelCount > 0) append("   ${f.channelCount} 声道")
+            if (f.sampleRate > 0) append("   ${f.sampleRate} Hz")
+        }
+    }
+
     override fun details() = buildString {
+        val buffer = bufferMaxMs?.let { "${it / 1000} 秒" } ?: "自动"
+        appendLine("前向缓冲目标   $buffer${if (lowMemory) " · 16 MiB 内存目标" else ""}")
+        appendLine("音频输出   ${audioOutputStatus()}")
+        appendLine("音频直通   ${when (audioOutput?.passthrough) {
+            true -> "开启"
+            false -> "关闭"
+            null -> "等待音频输出"
+        }}")
+        appendLine("隧道播放   ${when {
+            audioOutput?.tunneling == true -> "开启"
+            tunnelPlayback -> "已请求 · 由内核匹配可用轨道"
+            tunnelFailed -> "关闭 · 已回退普通解码"
+            tunnelRequested -> "关闭 · 当前输出不支持"
+            else -> "关闭"
+        }}")
+        val decodedTransfer = when (val transfer = decoderColorTransfer) {
+            android.media.MediaFormat.COLOR_TRANSFER_ST2084 -> "PQ"
+            android.media.MediaFormat.COLOR_TRANSFER_HLG -> "HLG"
+            android.media.MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> "SDR"
+            null -> "解码器未提供色彩传递信息"
+            else -> "色彩传递编号 $transfer"
+        }
+        if (firstVideoFrameRendered) appendLine("Surface 已收到视频帧 · $decodedTransfer")
+        else if (player.videoFormat != null) appendLine("Surface 等待首帧")
         player.videoFormat?.let { format ->
             append("视频   ${format.codecs ?: format.sampleMimeType.orEmpty()}")
             if (format.width > 0 && format.height > 0) append("   ${format.width} × ${format.height}")
@@ -181,6 +525,10 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
             if (format.bitrate > 0) append("   %.2f Mbps".format(format.bitrate / 1000000f))
             appendLine()
             format.colorInfo?.let { appendLine("片源色彩   $it") }
+            dolbyVisionProfile(format)?.let {
+                val strategy = prefs.getString("dolbyVisionMode", "自动") ?: "自动"
+                appendLine("Dolby Vision   $it · 策略 $strategy")
+            }
             videoDecoder?.let { appendLine("视频解码器   $it") }
             player.videoDecoderCounters?.let { appendLine("已渲染 ${it.renderedOutputBufferCount} 帧   丢帧 ${it.droppedBufferCount}") }
         }
@@ -193,7 +541,14 @@ internal class ExoKernel(context: Context, private val stream: Stream, data: Dat
         }
     }
 
+    private fun audioOutputStatus(): String {
+        return describeAudioOutput(audioManager)
+    }
+
     override fun release() {
+        if (android.os.Build.VERSION.SDK_INT >= 23) audioDeviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
+        runCatching { enhancer?.release() }
+        enhancer = null
         view.player = null
         player.release()
     }

@@ -13,6 +13,7 @@ import android.view.Window
 import android.widget.EditText
 import android.widget.AutoCompleteTextView
 import android.widget.ArrayAdapter
+import com.coveplayer.core.Folder
 import com.coveplayer.core.Person
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -29,11 +30,15 @@ private const val EXPORT_PREFERENCES = 715
 private const val IMPORT_BACKUP = 716
 private const val EXPORT_WITH_MEDIA = 717
 private const val IMPORT_ACCOUNTS = 718
+private const val EXPORT_ACCOUNTS = 719
+private const val INSTALL_PERMISSION = 720
 
 class Browser(
     private val activity: Activity,
     private val baselineOnly: () -> Boolean,
-    private val render: (Library?, String) -> Unit
+    private val castSender: CastSender? = null,
+    private val fullScreenSearch: Boolean = false,
+    private val display: (Library?, String) -> Unit
 ) {
     data class ResourceCard(val id: String, val title: String, val subtitle: String,
                             val address: String, val jellyfin: Boolean, val active: Boolean)
@@ -41,18 +46,25 @@ class Browser(
 
     fun mediaFolders(): List<com.coveplayer.core.Folder> = folderCards
     private val accounts = Accounts(activity.applicationContext)
+    val aggregateResume get() = prefs.getBoolean("aggregateResume", false)
+    val cardScale get() = when (prefs.getString("cardSize", "中")) { "大" -> 1.23; "小" -> 0.78; else -> 1.0 }
     private val network = activity.getSharedPreferences("network", Activity.MODE_PRIVATE)
     init {
         lanHttpEnabled = network.getBoolean("lanHttp", true)
+        AppProxy.load(network)
+        TvDiagnostics.install(activity)
     }
     private class Place(val query: Query, val row: Int, val index: Int, val id: String?, val card: Boolean, val action: Int)
     private val history = mutableListOf<Place>()
     private val queue = linkedMapOf<String, String>()
-    private val legacy = activity.getSharedPreferences("playback", Activity.MODE_PRIVATE)
+    private val services = CoveServices.get(activity)
+    private val playbackDatabase = PlaybackDatabase.get(activity)
+    private val legacy = playbackDatabase.preferences("playback")
+    private val discoveredRoutes = mutableMapOf<String, List<com.coveplayer.core.DomainRoute>>()
     private var prefs = legacy
-    private fun profile(id: String) = activity.getSharedPreferences("tracks-$id", Activity.MODE_PRIVATE)
-    private val homeTypes = mapOf("Movie,Series,Episode" to "最近添加", "Movie" to "最新电影",
-        "Series" to "最新剧集", "Episode" to "最新单集")
+    private fun profile(id: String) = playbackDatabase.preferences("tracks-$id")
+    private val homeTypes = mapOf("Movie,Series" to "最近添加", "Movie,Series,Episode" to "最近添加（含单集）",
+        "Movie" to "最新电影", "Series" to "最新剧集", "Episode" to "最新单集")
 
     private fun home(id: String): Query {
         val settings = profile(id)
@@ -63,19 +75,88 @@ class Browser(
     private val quality get() = prefs.getInt("quality", 0)
     private val autoNext get() = prefs.getBoolean("next", true)
     private var library: Library? = null
+    internal var addingServer = false
+        private set
+    internal val serverForm = ServerForm { address, visit ->
+        PhoneSetup(address, ::phoneState, ::phoneCommand, ::phoneUpload, onVisit = visit) {}
+    }
+    private val formVisible get() = !restoring && (library == null || addingServer)
+
+    private fun render(current: Library?, message: String) {
+        display(current, message)
+        if (formVisible && visible) serverForm.start()
+    }
+
+    internal fun addServer() {
+        if (busy) return
+        cancelNavigation()
+        closePhone()
+        addingServer = library != null
+        render(library, "")
+    }
+
+    internal fun restoreServers() {
+        if (android.os.Build.VERSION.SDK_INT >= 26) {
+            choices("恢复服务器", listOf("选择 TV 或原版 V7 加密备份" to { pickBackup(IMPORT_ACCOUNTS) },
+                "手机工作台上传加密备份" to ::phoneSetup, "批量导入账号" to ::importAccounts))
+        } else importAccounts()
+    }
+
+    internal fun probe(address: String) {
+        readMedia("正在测试连接…", {
+            val base = com.coveplayer.core.HttpsOrigin.normalizeServerAddress(address, allowLanHttp = lanHttpEnabled)
+            com.coveplayer.core.HttpsOrigin(base) { lanHttpEnabled }
+            val start = android.os.SystemClock.elapsedRealtime()
+            val info = transport.request("$base/System/Info/Public", emptyMap(), null, false)
+            val elapsed = android.os.SystemClock.elapsedRealtime() - start
+            val product = info.optString("ProductName")
+            val type = when {
+                product.contains("Jellyfin", true) -> "Jellyfin"
+                product.contains("Emby", true) -> "Emby"
+                info.optString("Id").isNotBlank() && info.optString("ServerName").isNotBlank() -> "类型未知"
+                else -> throw ServerError("未识别到 Emby 或 Jellyfin 服务器")
+            }
+            "✓  $type · " + info.optString("ServerName").ifBlank { "未命名" } + " · $elapsed ms"
+        }) { render(library, it) }
+    }
+
     var restoring = true
         private set
     private var refreshDetail = false
     private var busy = false
+    private var privacyGeneration = 0
+    private var pendingTvMediaId: String? = null
+    @Volatile private var remoteInput: EditText? = null
     private val browsing = Executors.newFixedThreadPool(if (activity.reducedMemory()) 2 else 3)
     private var navigationId = 0L
     private var loading: java.util.concurrent.Future<*>? = null
+    private var detailWarm: java.util.concurrent.Future<*>? = null
     private var refreshing: java.util.concurrent.Future<*>? = null
     private var visible = false
+    private var transitionJob: java.util.concurrent.Future<*>? = null
+    private val playbackHost = PlaybackHost(onAbort = {
+        cancelNavigation()
+        transitionJob?.let {
+            it.cancel(true)
+            transitionJob = null
+            busy = false
+        }
+        if (visible) render(library, "")
+    }) { previous -> if (player === previous) player = null }
     private var player: Dialog? = null
     private var menu: Dialog? = null
+    private var remotePlayback: RemotePlayback? = null
+    private var phoneSession: PhoneSetup? = null
+    private var phoneResultServer: Server? = null
+    private var phoneResults = emptyMap<String, Video>()
+    private var dlna: DlnaRenderer? = null
+    private val castController = DlnaController(activity, { castOrigin(it) }, ::launchCast)
     private var subtitleResult: ((Uri?) -> Unit)? = null
     private var backupOwner: String? = null
+
+    init {
+        playbackDatabase.migrateLegacyNamespaces()
+    }
 
     private fun pickSubtitle(callback: (Uri?) -> Unit) {
         val intent = Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
@@ -89,7 +170,45 @@ class Browser(
         }
     }
 
+    private var pendingInstaller: Intent? = null
+
+    private fun installUpdate(intent: Intent, requestPermission: Boolean) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 26 && !activity.packageManager.canRequestPackageInstalls()) {
+                if (!requestPermission) return information("更新未安装", "请在系统设置中允许 CovePlayer TV 安装未知应用")
+                val settings = Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    android.net.Uri.parse("package:" + activity.packageName))
+                activity.startActivityForResult(settings, INSTALL_PERMISSION)
+                pendingInstaller = intent
+            } else activity.startActivity(intent)
+        } catch (error: android.content.ActivityNotFoundException) {
+            information("更新失败", "系统缺少安装器或安装授权页面，请检查系统设置")
+        } catch (error: SecurityException) {
+            information("更新失败", "系统禁止安装此应用，请检查安装权限")
+        }
+    }
+
     fun fileResult(code: Int, result: Int, data: Intent?) {
+        if (code == INSTALL_PERMISSION) {
+            val installer = pendingInstaller ?: return
+            pendingInstaller = null
+            activity.window.decorView.post { if (visible) installUpdate(installer, false) }
+            return
+        }
+        if (code == EXPORT_ACCOUNTS) {
+            backupOwner = null
+            if (result != Activity.RESULT_OK) return
+            val uri = data?.data ?: return information("迁移账号", "未获得文件地址")
+            promptValue("为可见账号的登录会话设置迁移口令（至少 10 位）", true, false) { password ->
+                if (password.length < 10) return@promptValue information("迁移账号", "口令至少 10 位")
+                submit("正在加密账号…", {
+                    val bytes = CovePreferences.exportSessions(accounts, password)
+                    val output = activity.contentResolver.openOutputStream(uri, "wt") ?: throw ServerError("文件不可写")
+                    output.use { it.write(bytes) }
+                }, recover = { information("迁移失败", it) }) { information("迁移账号", "已导出加密文件，请在另一台电视选择批量迁移。") }
+            }
+            return
+        }
         if (code in EXPORT_PREFERENCES..IMPORT_ACCOUNTS) {
             val owner = backupOwner
             backupOwner = null
@@ -138,7 +257,8 @@ class Browser(
         val input = EditText(activity).apply {
             setSingleLine()
             if (secret) {
-                inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+                inputType = if (title.endsWith("PIN")) android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                    else android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
                 isSaveEnabled = false
             }
         }
@@ -150,7 +270,11 @@ class Browser(
     }
 
     fun start() {
+        playbackHost.closeExternal()
         visible = true
+        if (formVisible) serverForm.start()
+        if (network.getBoolean("dlnaEnabled", false) && lanHttpEnabled) startDlna()
+        library?.server?.let(offline::retryPending)
         if (refreshDetail) {
             refreshDetail = false
             library?.let { browse(it.query, replace = true) }
@@ -159,6 +283,14 @@ class Browser(
 
     fun stop(destroy: Boolean = false) {
         visible = false
+        serverForm.stop()
+        privacyGeneration++
+        if (accounts.unlocked) lockSpace()
+        detailWarm?.cancel(true)
+        if (destroy) playbackHost.closeExternal()
+        if (destroy) castSender?.close() else castSender?.cancelPending()
+        closePhone()
+        stopDlna()
         if (loading != null) render(library, "")
         cancelNavigation()
         if (destroy) {
@@ -168,6 +300,7 @@ class Browser(
         rememberFolder()
         if (subtitleResult != null && !destroy) return
         subtitleResult = null
+        playbackHost.cancel()
         if (player != null) refreshDetail = true
         player?.dismiss()
         player = null
@@ -175,18 +308,31 @@ class Browser(
     }
 
     private fun <T> submit(message: String, action: () -> T, recover: ((String) -> Unit)? = null, success: (T) -> Unit) {
-        if (busy) return
+        if (busy) return playbackHost.abortPending()
         cancelNavigation()
         busy = true
         render(library, message)
-        requests.execute {
+        val privateRequest = accounts.unlocked
+        val held = playbackHost.pending
+        val job = requests.submit {
             val result = try {
                 Result.success(action())
             } catch (e: Exception) {
                 Result.failure(e)
             }
             activity.runOnUiThread {
+                // 网络层可能在取消后才返回，旧结果不能覆盖新会话或重新拉起播放器。
+                if (privateRequest && !accounts.unlocked) {
+                    busy = false
+                    (result.getOrNull() as? Library)?.cache?.close()
+                    return@runOnUiThread
+                }
+                if (held != null && playbackHost.pending !== held) {
+                    (result.getOrNull() as? Library)?.cache?.close()
+                    return@runOnUiThread
+                }
                 if (activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                transitionJob = null
                 busy = false
                 val initial = restoring
                 restoring = false
@@ -194,6 +340,7 @@ class Browser(
                     if (!initial) render(library, "")
                     success(value)
                 }, { error ->
+                    playbackHost.abortPending()
                     val message = failureMessage(error)
                     render(library, message)
                     if (visible && recover != null) {
@@ -206,6 +353,7 @@ class Browser(
                 })
             }
         }
+        if (held != null) transitionJob = job
     }
 
     private fun cancelNavigation() {
@@ -218,9 +366,10 @@ class Browser(
     }
 
     private fun <T> readMedia(message: String, read: () -> T, display: (T) -> Unit) {
-        if (busy || browsing.isShutdown) return
+        if (busy || browsing.isShutdown) return playbackHost.abortPending()
         cancelNavigation()
         val owner = navigationId
+        val formRequest = formVisible
         val current = library
         val root = activity.window.decorView
         root.postDelayed({
@@ -230,16 +379,22 @@ class Browser(
             val version = current?.cache?.revision
             val result = runCatching(read)
             activity.runOnUiThread {
-                if (owner != navigationId || library !== current || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
+                if (owner != navigationId || library !== current || activity.isDestroyed || activity.isFinishing) {
+                    (result.getOrNull() as? Library)?.takeIf { it.cache !== current?.cache }?.cache?.close()
+                    return@runOnUiThread
+                }
                 loading = null
-                if (current?.cache?.revision != version) {
+                val loaded = result.getOrNull() as? Library
+                if (!formRequest && current?.cache?.revision != version && (loaded == null || loaded.cache === current?.cache)) {
                     readMedia(message, read, display)
                     return@runOnUiThread
                 }
                 render(current, "")
                 result.fold(display) { error ->
+                    playbackHost.abortPending()
                     val reason = failureMessage(error)
                     render(current, reason)
+                    if (formRequest) return@runOnUiThread
                     choices(reason, listOf("重试" to { readMedia(message, read, display) }, "切换账号" to ::chooseAccount,
                         "本地视频" to ::localMedia))
                 }
@@ -276,10 +431,37 @@ class Browser(
     }
 
     private fun show(next: Library?, message: String = "") {
+        if (next != null && !accounts.allowed(next.server.account.deviceId)) {
+            next.cache.close()
+            return
+        }
         cancelNavigation()
         if (library?.cache !== next?.cache) library?.cache?.close()
         library = next
-        val empty = next != null && !next.query.settings && next.item == null && next.videos.isEmpty() && next.resume.isEmpty()
+        detailWarm?.cancel(true)
+        val detail = next?.item
+        if (detail != null && !detail.series && detail.kind != "Season" && quality == 0 &&
+            prefs.getBoolean("detailWarm", false) && prefs.getBoolean("prefetch", !activity.reducedMemory())) {
+            val policy = DolbyVisionPolicy(activity.window.decorView.display, prefs.getString("dolbyVisionMode", "自动"))
+            val at = resumePosition(detail.positionMs)
+            val amount = prefs.getInt("rangeMiB", 0)
+            val sourceOrder = prefs.getString("sourceOrder", "自动选择").orEmpty()
+            activity.window.decorView.postDelayed({
+                if (visible && library === next && player == null && !busy) {
+                    detailWarm = PlaybackPrefetch.warmNext(activity.applicationContext, next.server, amount) {
+                        next.server.playback(detail.copy(positionMs = at), false, audioCodecs(), baselineOnly(),
+                            videoCodecs = videoCodecs, allowDolbyVision = policy::preserve, dolbyVisionBaseLayer = policy::baseLayer, sourceOrder = sourceOrder)
+                    }
+                }
+            }, 450)
+        }
+        if (next?.query?.home == true) {
+            TvSystemSync.sync(activity, next.server.account, next.videos,
+                next.resume.takeIf { !next.stale && next.query.showResume })
+        }
+        val empty = next != null && !next.query.settings && !next.query.resources &&
+            !next.query.folderPicker && !next.query.searchPage &&
+            next.item == null && next.videos.isEmpty() && next.resume.isEmpty()
         render(next, when {
             !empty -> message
             next?.query?.similar != null -> "服务器暂无相似推荐"
@@ -289,6 +471,12 @@ class Browser(
     }
 
     private fun switch(next: Library?) {
+        addingServer = false
+        serverForm.stop()
+        if (library?.server !== next?.server) castSender?.close()
+        val previousAccount = library?.server?.account?.deviceId
+        val nextAccount = next?.server?.account?.deviceId
+        if (previousAccount != null && previousAccount != nextAccount) TvSystemSync.clear(activity, previousAccount)
         history.clear()
         queue.clear()
         if (next != null) {
@@ -315,10 +503,15 @@ class Browser(
         }
         if (next != null && next.resume.isNotEmpty()) next.row = 1
         show(next)
+        if (visible) next?.server?.let(offline::retryPending)
+        pendingTvMediaId?.let { id ->
+            pendingTvMediaId = null
+            next?.let { browse(Query("媒体详情", detail = id)) }
+        }
     }
 
-    private fun saved(id: String): Library {
-        val saved = accounts.get(id)
+    private fun saved(id: String, candidate: com.coveplayer.core.Account? = null): Library {
+        val saved = candidate ?: accounts.get(id)
         val server = saved.server()
         val settings = profile(id)
         if (settings.contains("syncFolder")) {
@@ -333,10 +526,17 @@ class Browser(
         }
         try {
             val next = openLibrary(activity, server, home(id))
+            if (candidate != null) return next
+            runCatching {
+                val resolved = server.homeName
+                if (resolved.isNotBlank() && resolved != saved.serverName) {
+                    accounts.updateServerName(id, resolved)
+                }
+            }
             if (server.account.address != saved.address) accounts.select(server.account)
             return next
         } catch (error: ServerError) {
-            if (error.status == 401) accounts.remove(id)
+            if (candidate == null && error.status == 401) accounts.remove(id)
             throw error
         }
     }
@@ -344,23 +544,34 @@ class Browser(
     fun restore() {
         val intent = activity.intent
         val uri = intent.data
-        if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "content" && intent.type?.startsWith("video/") == true) {
+        if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "coveplayer" && uri.host == "media") {
+            val target = uri.pathSegments.singleOrNull()?.takeIf { it.length in 1..256 }
+            val owner = uri.getQueryParameter("account")
+            submit("正在恢复会话…", {
+                val id = accounts.restorable()
+                if (owner == null || owner == id) pendingTvMediaId = target
+                id?.let(::saved)
+            }, success = ::switch)
+        } else if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "content" && intent.type?.startsWith("video/") == true) {
             openFile(uri, false, false)
         } else submit("正在恢复会话…", { accounts.restorable()?.let(::saved) }, success = ::switch)
     }
 
-    fun login(address: String, name: String, password: String, port: String = "") {
-        val base = if (port.isBlank()) address else {
-            val number = port.trim().toIntOrNull()
-            if (number == null || number !in 1..65535) return render(library, "端口范围为 1–65535")
-            val uri = Uri.parse(address.trim())
-            val authority = uri.encodedAuthority ?: return render(library, "请填写包含 https:// 或 http:// 的地址")
-            if ('@' in authority) return render(library, "请单独填写用户名和密码")
-            val host = if (authority.lastIndexOf(':') > authority.lastIndexOf(']')) authority.substringBeforeLast(':') else authority
-            uri.buildUpon().encodedAuthority("$host:$number").build().toString()
-        }
-        submit("正在登录…", { accounts.login(base, name, password) }) { id ->
-            submit("登录成功，正在加载首页…", { saved(id) }, success = ::switch)
+    fun login(address: String, name: String, password: String, alias: String = "") {
+        if (loading != null && formVisible) return
+        readMedia("正在登录…", {
+            if (alias.trim().length > 80 || alias.any { it.isISOControl() }) throw ServerError("名称限 80 个字符")
+            val candidate = accounts.authenticate(address, name, password)
+            saved(candidate.deviceId, candidate)
+        }) { next ->
+            // 只有页面仍在且首页加载成功后才替换之前的登录身份。
+            try {
+                accounts.select(next.server.account, alias = alias)
+            } catch (error: Exception) {
+                next.cache.close()
+                return@readMedia render(library, failureMessage(error))
+            }
+            switch(next)
         }
     }
 
@@ -376,15 +587,34 @@ class Browser(
 
     fun information(title: String, text: String) {
         if (activity.isDestroyed || activity.isFinishing) return
-        panel(title, listOf("关闭" to {}), description = text)
+        val side = player?.isShowing == true
+        (menu as? PlayerMenu)?.dismiss()
+        val dialog = TvDialogs.showInfoPanel(activity, title, text, side = side, reduceEffects = reduceEffects)
+        menu = dialog
+        dialog.setOnDismissListener { if (menu === dialog) menu = null }
+    }
+
+    private fun confirmDanger(title: String, message: String, confirmLabel: String, onConfirm: () -> Unit) {
+        if (!visible || activity.isDestroyed || activity.isFinishing) return
+        (menu as? PlayerMenu)?.dismiss()
+        val dialog = TvDialogs.showConfirmPanel(
+            activity = activity,
+            title = title,
+            message = message,
+            confirmLabel = confirmLabel,
+            danger = true,
+            reduceEffects = reduceEffects,
+            onConfirm = onConfirm
+        )
+        menu = dialog
+        dialog.setOnDismissListener { if (menu === dialog) menu = null }
     }
 
     private fun panel(title: String, options: List<Pair<String, () -> Unit>>,
                       description: String? = null, input: EditText? = null, countdown: (() -> Unit)? = null,
                       qr: android.widget.ImageView? = null, onDismiss: (() -> Unit)? = null,
                       back: (() -> Unit)? = null, focusIndex: Int? = null) {
-        val metrics = activity.resources.displayMetrics
-        fun dp(value: Int) = (value * metrics.density).toInt()
+        remoteInput = input
         val side = player?.isShowing == true
         val floating = menu as? PlayerMenu
         if (side && options.isNotEmpty() && description == null && input == null && countdown == null &&
@@ -396,139 +626,71 @@ class Browser(
             return
         }
         floating?.dismiss()
-        val dialog = Dialog(activity)
-        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
-        dialog.window?.setBackgroundDrawable(GradientDrawable().apply {
-            cornerRadius = if (side) 0f else dp(22).toFloat()
-            setColor(if (side) 0xF50D151E.toInt() else 0xFA111B26.toInt())
-        })
-        val body = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(22), dp(20), dp(22), dp(18))
-        }
-        body.addView(TextView(activity).apply {
-            text = title
-            textSize = 21f
-            setTextColor(-1)
-            setPadding(dp(8), 0, dp(8), dp(14))
-        })
-        if (input != null) {
-            input.setTextColor(-1)
-            input.setHintTextColor(0xFFB6C6D7.toInt())
-            input.setPadding(dp(12), dp(12), dp(12), dp(12))
-            fun highlight(focused: Boolean) {
-                input.background = GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
-                    setColor(0xFF223546.toInt())
-                    if (focused) setStroke(dp(2), -1)
+        var holder: Dialog? = null
+        val dialog = when {
+            input != null -> TvDialogs.showInputPanel(
+                activity = activity,
+                title = title,
+                input = input,
+                options = options,
+                side = side,
+                reduceEffects = reduceEffects,
+                description = description,
+                onDismiss = {
+                    onDismiss?.invoke()
+                    if (remoteInput === input) remoteInput = null
+                    if (menu === holder) menu = null
+                },
+                onCancel = back
+            )
+            description != null && options.size == 1 && qr == null && countdown == null && onDismiss == null && back == null ->
+                TvDialogs.showInfoPanel(
+                    activity = activity,
+                    title = title,
+                    text = description,
+                    side = side,
+                    reduceEffects = reduceEffects,
+                    closeLabel = options.first().first
+                ).also { created ->
+                    created.setOnDismissListener { if (menu === created) menu = null }
                 }
-            }
-            highlight(false)
-            input.setOnFocusChangeListener { _, focused -> highlight(focused) }
-            body.addView(input, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+            else -> TvDialogs.showSelectionPanel(
+                activity = activity,
+                title = title,
+                options = options,
+                side = side || fullScreenSearch && title in setOf("分类", "排序", "筛选", "年份", "类型", "多源元数据来源"),
+                reduceEffects = reduceEffects,
+                description = description,
+                qr = qr,
+                countdown = countdown,
+                focusIndex = focusIndex,
+                onDismiss = {
+                    onDismiss?.invoke()
+                    if (menu === holder) menu = null
+                },
+                onCancel = back,
+                isActive = { visible && menu === holder }
+            )
         }
-        if (description != null) body.addView(TextView(activity).apply {
-            text = description
-            textSize = 16f
-            setTextColor(0xFFD3E2EA.toInt())
-            setLineSpacing(dp(4).toFloat(), 1f)
-            setPadding(dp(8), 0, dp(8), dp(14))
-        })
-        if (qr != null) body.addView(qr, -1, minOf(dp(240), metrics.heightPixels / 2))
-        for ((label, action) in options) {
-            val button = TextView(activity).apply {
-                text = label
-                textSize = 16f
-                gravity = Gravity.CENTER_VERTICAL
-                minHeight = dp(46)
-                setPadding(dp(16), dp(9), dp(16), dp(9))
-                isFocusable = true
-                setTextColor(-1)
-                fun fill(active: Boolean) = GradientDrawable().apply {
-                    cornerRadius = dp(12).toFloat()
-                    setColor(if (active) -1 else 0x10FFFFFF)
-                }
-                background = fill(false)
-                setOnFocusChangeListener { _, focused ->
-                    setTextColor(if (focused) 0xFF0C1117.toInt() else -1)
-                    background = fill(focused)
-                }
-                setOnClickListener {
-                    dialog.dismiss()
-                    action()
-                }
-            }
-            body.addView(button, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
-        }
-        val scroll = ScrollView(activity).apply {
-            addView(body)
-            isFocusable = description != null
-            if (description != null) descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
-        }
+        holder = dialog
         menu = dialog
-        val timer = countdown?.let { playNext ->
-            object : CountDownTimer(5000, 1000) {
-                override fun onTick(remaining: Long) {
-                    (body.getChildAt(0) as TextView).text = "${(remaining + 999) / 1000} 秒后播放 · $title"
-                }
-
-                override fun onFinish() {
-                    if (!visible || !dialog.isShowing || menu !== dialog) return
-                    dialog.dismiss()
-                    playNext()
-                }
-            }
-        }
-        dialog.setOnDismissListener {
-            timer?.cancel()
-            onDismiss?.invoke()
-            if (menu === dialog) menu = null
-        }
-        dialog.setOnCancelListener { back?.invoke() }
-        dialog.setContentView(scroll)
-        dialog.show()
-        timer?.start()
-        val width = minOf(dp(if (description == null) 420 else 580), metrics.widthPixels - dp(64))
-        if (side) {
-            val panelWidth = (metrics.widthPixels * if (description == null) 0.39f else 0.5f).toInt()
-            dialog.window?.apply {
-                setGravity(Gravity.END)
-                setDimAmount(0.24f)
-                setLayout(panelWidth, -1)
-            }
-            if (!reduceEffects) {
-                scroll.translationX = panelWidth.toFloat()
-                scroll.animate().translationX(0f).setDuration(220).start()
-            }
-        } else dialog.window?.setLayout(width, -2)
-        when {
-            input != null -> input.requestFocus()
-            description != null -> {
-                scroll.requestFocus()
-                scroll.post {
-                    if (dialog.isShowing && body.height <= scroll.height && options.isNotEmpty()) {
-                        body.getChildAt(body.childCount - options.size).requestFocus()
-                    }
-                }
-            }
-            else -> {
-                val selected = focusIndex?.coerceIn(options.indices)
-                    ?: options.indexOfFirst { it.first.startsWith("✓  ") }.coerceAtLeast(0)
-                body.getChildAt(selected + 1).requestFocus()
-            }
-        }
     }
 
     fun chooseResource() = submit("正在读取资源…", { resourceCards() }) { cards ->
         val options = cards.map { card ->
             (if (card.active) "✓  ${card.title}" else card.title) to { selectResource(card.id) }
-        } + listOf("管理资源" to ::manageAccounts)
+        } + listOf("添加服务器" to ::addServer, "管理资源" to ::manageAccounts)
         choices("切换资源", options)
     }
 
     fun resourceCards(): List<ResourceCard> = accounts.cards().map { card ->
         val host = runCatching { java.net.URI(card.address).host }.getOrNull().orEmpty()
-        ResourceCard(card.id, card.serverName.ifBlank { host.ifBlank { card.label } },
+        val displayTitle = if (card.alias.isNotBlank()) card.alias else if (card.active) {
+            library?.server?.homeName?.takeIf { it.isNotBlank() } ?: card.serverName.ifBlank { host.ifBlank { card.label } }
+        } else {
+            card.serverName.ifBlank { host.ifBlank { card.label } }
+        }
+        ResourceCard(card.id, displayTitle,
             "${card.user} · ${if (card.jellyfin) "Jellyfin" else "Emby"}", card.address,
             card.jellyfin, card.active)
     }
@@ -540,27 +702,78 @@ class Browser(
 
     fun selectResourceFromUi(id: String) = selectResource(id)
 
+    private fun lockSpace() {
+        accounts.lock()
+        closePhone()
+        activity.window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        folderCards = emptyList()
+        prefs = legacy
+        switch(null)
+    }
+
+    private fun privateSpace(change: Boolean = false) {
+        closePhone()
+        val generation = privacyGeneration
+        if (!accounts.unlocked || change) {
+            val setup = !accounts.pinSet || change
+            fun verify(pin: String) {
+                submit("正在校验…", { accounts.checkPin(pin, change) }, recover = { information("隐藏空间", it) }) {
+                    if (visible && generation == privacyGeneration) {
+                        accounts.unlock()
+                        activity.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+                        privateSpace()
+                    }
+                }
+            }
+            prompt(if (setup) "设置四位数字 PIN" else "输入四位数字 PIN", true) { pin ->
+                if (!setup) verify(pin) else prompt("再次输入 PIN", true) {
+                    if (pin == it) verify(pin) else information("隐藏空间", "两次 PIN 不一致")
+                }
+            }
+            return
+        }
+        val options = accounts.cards().map { card ->
+            (if (accounts.hidden(card.id)) "取消隐藏" else "隐藏") + " · " + card.label to {
+                accounts.toggleHidden(card.id)
+                privateSpace()
+            }
+        }
+        choices("隐藏空间 · 退出到后台自动锁定", listOf("浏览已解锁资源" to ::chooseResource,
+            "立即锁定" to { lockSpace(); manageAccounts() }, "修改 PIN" to { privateSpace(true) }) + options)
+    }
+
     fun manageAccounts() = submit("正在读取账号…", { accounts.list() }) { saved ->
         val options = mutableListOf<Pair<String, () -> Unit>>()
         for ((id, label) in saved) {
             val active = library?.server?.account?.deviceId == id
             options.add((if (active) "✓  $label" else label) to { selectAccount(id, label) })
         }
-        if (library != null) options.add("添加服务器或账号" to { switch(null) })
+        if (library != null) options.add("添加服务器" to ::addServer)
         options.add("查找局域网服务器" to ::findServers)
         options.add("手机扫码配置" to ::phoneSetup)
+        options.add("应用内代理" to { proxySettings() })
+        options.add(dlnaOption())
         options.add(lanHttpOption())
+        options.add("隐藏空间" to { privateSpace() })
         options.add("批量导入账号" to ::importAccounts)
         if (android.os.Build.VERSION.SDK_INT >= 26) {
-            options.add("从原版加密备份添加账号" to { pickBackup(IMPORT_ACCOUNTS) })
+            if (library != null) options.add("加密导出可见账号（不含隐藏账号）" to { pickBackup(EXPORT_ACCOUNTS) })
+            options.add("手机扫码迁移 · 上传加密备份" to ::phoneSetup)
+            options.add("批量迁移 · TV 或原版 V7 加密备份" to { pickBackup(IMPORT_ACCOUNTS) })
         }
         choices("管理服务器与账号", options)
     }
 
     fun chooseAccount() = chooseResource()
 
+    internal var phoneSearch: ((String, List<Video>) -> Unit)? = null
+
     fun phoneSetup() {
         if (!lanHttpEnabled) return information("手机扫码配置", "请先在账号列表开启局域网 HTTP")
+        phoneSession?.let { session ->
+            return choices(if (session.paired) "手机工作台已连接" else "二维码等待连接", listOf(
+                "关闭工作台" to { closePhone() }, "重新生成二维码" to { closePhone(); phoneSetup() }))
+        }
         submit("正在查找本机地址…", { PhoneSetup.addresses() }) { addresses ->
             if (!visible) return@submit
             when (addresses.size) {
@@ -582,21 +795,30 @@ class Browser(
                 if (visible && menu === dialog) choices("二维码已过期", listOf("重新生成" to ::phoneSetup))
             }
         }
-        panel("手机扫码配置 · 2 分钟有效", listOf("取消" to {}),
-            description = "手机与电视需在同一可信局域网。扫码后通过 HTTP 明文传输账号和密码。",
+        panel("手机扫码配置 · 2 分钟有效", listOf("取消" to { closePhone() }),
+            description = "手机与电视需在同一可信局域网。进入手机工作台后，电视会关闭此二维码并继续接受遥控指令。",
             qr = qr, onDismiss = {
                 handler.removeCallbacks(expire)
-                listener?.close()
+                if (listener?.paired != true && phoneSession === listener) closePhone()
             })
         dialog = menu!!
         handler.postDelayed(expire, PhoneSetup.TIMEOUT)
         kotlin.concurrent.thread(name = "CovePhoneSetup") {
             val result = runCatching {
-                PhoneSetup(ip).use { setup ->
+                PhoneSetup(ip, ::phoneState, ::phoneCommand, ::phoneUpload) {
+                    activity.runOnUiThread {
+                        if (visible && phoneSession === listener) {
+                            dialog.dismiss()
+                            android.widget.Toast.makeText(activity, "手机工作台已连接", android.widget.Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }.use { setup ->
                     val bitmap = setup.code()
                     activity.runOnUiThread {
                         if (visible && dialog.isShowing && menu === dialog) {
                             listener = setup
+                            phoneSession = setup
+                            qr.contentDescription = "手机工作台地址 ${setup.url}"
                             qr.setImageBitmap(bitmap)
                         } else setup.close()
                     }
@@ -604,18 +826,359 @@ class Browser(
                 }
             }
             activity.runOnUiThread {
-                if (!visible || !dialog.isShowing || menu !== dialog) return@runOnUiThread
-                dialog.dismiss()
+                if (!visible || phoneSession !== listener || listener == null && !dialog.isShowing) return@runOnUiThread
+                phoneSession = null
+                if (dialog.isShowing) dialog.dismiss()
                 val account = result.getOrNull()
                 if (account == null) {
-                    information("手机扫码配置", result.exceptionOrNull()?.let(::failureMessage) ?: "二维码已过期")
+                    if (listener?.paired == true) android.widget.Toast.makeText(activity, "手机工作台已结束", android.widget.Toast.LENGTH_SHORT).show()
+                    else information("手机扫码配置", result.exceptionOrNull()?.let(::failureMessage) ?: "二维码已过期")
+                } else if (formVisible) {
+                    serverForm.received(account)
                 } else {
                     panel("确认添加账号", listOf("取消" to {}, "确认登录" to {
-                        login(account.address, account.name, account.password)
+                        login(account.address, account.name, account.password, account.alias)
                     }), description = "服务器  ${account.address}\n用户名  ${account.name}")
                 }
             }
         }
+    }
+
+    private fun closePhone() {
+        phoneSession?.close()
+        phoneSession = null
+        phoneResultServer = null
+        phoneResults = emptyMap()
+    }
+
+    private fun updateRemotePlayback(control: RemotePlayback?) {
+        if (control == null && remotePlayback != null) closePhone()
+        remotePlayback = control
+    }
+
+    private fun <T> phoneMain(action: () -> T): T {
+        val caller = Thread.currentThread()
+        val task = java.util.concurrent.FutureTask {
+            if (!visible || phoneSession?.serves(caller) != true || !lanHttpEnabled) throw ServerError("工作台已关闭")
+            action()
+        }
+        activity.runOnUiThread(task)
+        try { return task.get(3, java.util.concurrent.TimeUnit.SECONDS) }
+        catch (error: java.util.concurrent.ExecutionException) { throw error.cause ?: error }
+        catch (error: java.util.concurrent.TimeoutException) { task.cancel(false); throw ServerError("电视正在忙，请重试") }
+    }
+
+    private fun phoneChoiceId(playback: RemotePlayback, index: Int, name: String) = "${playback.id}:$index:${name.hashCode()}"
+
+    private fun fontDirectory() = java.io.File(activity.filesDir, "subtitle-fonts")
+    private fun phoneFontFile(name: String): java.io.File? {
+        if (name.length !in 1..100 || name in listOf(".", "..") || name.any { it.isISOControl() || it in "/\\:" } ||
+            name.substringAfterLast('.', "").lowercase() !in setOf("ttf", "otf")) return null
+        val directory = fontDirectory()
+        val file = java.io.File(directory, name)
+        return file.takeIf { file.canonicalFile.parentFile == directory.canonicalFile }
+    }
+
+    private fun phoneDisplayLabel(value: String, fallback: String): String {
+        if ("://" in value || '\\' in value || value.trimStart().startsWith('/') ||
+            Regex("""(?i)(authorization|api[_-]?key|token)\s*[=:]""").containsMatchIn(value)) return fallback
+        return value.filterNot(Char::isISOControl).take(160).ifBlank { fallback }
+    }
+
+    private fun phoneState(): PhoneState = phoneMain {
+        val remote = remotePlayback
+        val state = remote?.state?.invoke()
+        fun tracks(kind: String) = remote?.choices?.invoke(kind).orEmpty().mapIndexed { index, (label, _) ->
+            val fallback = when (kind) {
+                "version" -> "版本"
+                "audio" -> "音轨"
+                else -> "字幕选项"
+            }
+            PhoneChoice(phoneChoiceId(remote!!, index, label), phoneDisplayLabel(label, "$fallback ${index + 1}"))
+        }
+        PhoneState(library?.server?.let { if (it.account.jellyfin) "当前使用 Jellyfin" else "当前使用 Emby" } ?: "未选择服务器",
+            state?.let { "${phoneDisplayLabel(it.title, "当前媒体")} · ${when (it.state) { "PLAYING" -> "播放中"; "TRANSITIONING" -> "缓冲中"; "PAUSED_PLAYBACK" -> "已暂停"; else -> "已停止" }}" } ?: "当前没有播放",
+            resourceCards().mapIndexed { index, card ->
+                val kind = if (card.jellyfin) "Jellyfin" else "Emby"
+                PhoneChoice(card.id, "${if (card.active) "✓ " else ""}$kind · 账号 ${index + 1}")
+            },
+            tracks("version"), tracks("audio"), tracks("subtitle"),
+            fontDirectory().listFiles().orEmpty().filter { it.isFile && phoneFontFile(it.name) != null }.map { PhoneChoice(it.name, it.name) },
+            state?.position ?: 0, state?.duration ?: 0)
+    }
+
+    private fun phoneCommand(action: String, value: String, extra: String): PhoneReply {
+        if (action == "search") {
+            val term = value.trim().take(256)
+            if (term.isEmpty()) return PhoneReply("请输入搜索词")
+            val current = phoneMain { library } ?: return PhoneReply("请先连接服务器")
+            val found = current.server.browse(Query(search = term), limit = 30).videos
+            return phoneMain {
+                if (library?.server !== current.server) return@phoneMain PhoneReply("账号已切换，请重新搜索", emptyList())
+                phoneResultServer = current.server
+                phoneResults = found.associateBy { it.id }
+                if (visible && library === current && current.query.searchPage && player == null) {
+                    phoneSearch?.invoke(term, found)
+                }
+                PhoneReply(if (found.isEmpty()) "没有搜索结果" else "选择媒体推送到电视", found.map { PhoneChoice(it.id, it.title) })
+            }
+        }
+        if (action == "push") {
+            val (current, selected) = phoneMain {
+                val current = library?.takeIf { it.server === phoneResultServer } ?: throw ServerError("请重新搜索")
+                current to (phoneResults[value] ?: throw ServerError("搜索结果已变化"))
+            }
+            val target = if (selected.series) {
+                current.server.episodeToPlay(selected.id)
+                    ?: return PhoneReply("没有可播放剧集")
+            } else selected
+            return phoneMain {
+                if (busy || library?.server !== current.server) return@phoneMain PhoneReply("电视正在忙或账号已切换")
+                menu?.dismiss(); player?.dismiss()
+                activity.window.decorView.post { if (visible && library?.server === current.server) episode(current, target.id) }
+                PhoneReply("已提交播放 · ${target.title}")
+            }
+        }
+        return phoneMain {
+            val remote = remotePlayback
+            if (proxyDialog?.isShowing == true && action in setOf("key", "text", "proxy", "subscription")) {
+                return@phoneMain PhoneReply("请在电视上确认或取消代理设置")
+            }
+            when (action) {
+                "subscription" -> {
+                    if (nodeEngine == null || busy || player != null || menu?.isShowing == true) return@phoneMain PhoneReply("当前电视无法接收订阅")
+                    panel("手机发来的 Mihomo 订阅", listOf("取消" to {}, "读取节点列表" to { importNodes(value) }),
+                        description = "仅接受自己发送的订阅。选定节点后会替换原订阅并启用代理。")
+                    proxyDialog = menu
+                    return@phoneMain PhoneReply("已送达，请在电视上确认并选择节点")
+                }
+                "proxy" -> {
+                    if (busy || player != null || menu?.isShowing == true) return@phoneMain PhoneReply("请先在电视上关闭播放或弹窗")
+                    val endpoint = ProxyEndpoint.parse(value) ?: return@phoneMain PhoneReply("请填写 HTTP 或 SOCKS5 局域网 IP 和端口，不支持账号密码")
+                    editProxy(library?.server?.account?.address, endpoint.label)
+                    return@phoneMain PhoneReply("已送到电视，请用电视遥控器确认保存并启用")
+                }
+                "account" -> {
+                    if (busy || resourceCards().none { it.id == value }) return@phoneMain PhoneReply("账号不可用或电视正在忙")
+                    menu?.dismiss(); player?.dismiss(); phoneResults = emptyMap(); phoneResultServer = null
+                    activity.window.decorView.post { if (visible) activate(value) }
+                    return@phoneMain PhoneReply("已提交账号切换", emptyList())
+                }
+                "key" -> {
+                    val key = when (value) {
+                        "DPAD_UP" -> android.view.KeyEvent.KEYCODE_DPAD_UP
+                        "DPAD_DOWN" -> android.view.KeyEvent.KEYCODE_DPAD_DOWN
+                        "DPAD_LEFT" -> android.view.KeyEvent.KEYCODE_DPAD_LEFT
+                        "DPAD_RIGHT" -> android.view.KeyEvent.KEYCODE_DPAD_RIGHT
+                        "DPAD_CENTER" -> android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                        "BACK" -> android.view.KeyEvent.KEYCODE_BACK
+                        else -> return@phoneMain PhoneReply("不支持的按键")
+                    }
+                    val now = android.os.SystemClock.uptimeMillis()
+                    val target = menu?.takeIf { it.isShowing } ?: player?.takeIf { it.isShowing }
+                    for (event in listOf(android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_DOWN, key, 0),
+                        android.view.KeyEvent(now, now, android.view.KeyEvent.ACTION_UP, key, 0))) {
+                        if (target != null) target.dispatchKeyEvent(event) else activity.dispatchKeyEvent(event)
+                    }
+                }
+                "text" -> {
+                    val input = remoteInput ?: return@phoneMain PhoneReply("电视当前没有输入框")
+                    input.append(value.take((4096 - input.length()).coerceAtLeast(0))); input.setSelection(input.text.length); input.requestFocus()
+                }
+                "deleteFont", "renameFont" -> {
+                    val file = phoneFontFile(value)?.takeIf { it.isFile } ?: return@phoneMain PhoneReply("字体不存在")
+                    if (action == "deleteFont") {
+                        if (!file.delete()) return@phoneMain PhoneReply("删除失败")
+                        updateSubtitleFont(file.name, null)
+                        return@phoneMain PhoneReply("字体已删除")
+                    }
+                    val renamed = phoneFontFile(extra)?.takeUnless { it.exists() } ?: return@phoneMain PhoneReply("名称无效或已存在")
+                    if (!file.extension.equals(renamed.extension, true)) return@phoneMain PhoneReply("请保留字体文件扩展名")
+                    if (!file.renameTo(renamed)) return@phoneMain PhoneReply("重命名失败")
+                    updateSubtitleFont(file.name, renamed.name)
+                    return@phoneMain PhoneReply("字体已重命名")
+                }
+                else -> {
+                    val playback = remote ?: return@phoneMain PhoneReply("电视当前没有播放")
+                    val state = playback.state()
+                    when (action) {
+                        "play" -> playback.play()
+                        "pause" -> playback.pause()
+                        "stop" -> playback.stop()
+                        "previous", "next" -> if (!playback.episode(action == "next")) return@phoneMain PhoneReply("当前媒体没有上一集或下一集")
+                        "rewind", "forward", "seek" -> {
+                            if (!state.seekable) return@phoneMain PhoneReply("当前媒体不支持定位")
+                            val at = when (action) {
+                                "rewind" -> state.position - 10000
+                                "forward" -> state.position + 10000
+                                else -> value.toLongOrNull()?.takeIf { it in 0..(Long.MAX_VALUE / 1000) }?.times(1000)
+                                    ?: return@phoneMain PhoneReply("定位时间无效")
+                            }
+                            playback.seek(at.coerceIn(0, state.duration.takeIf { it > 0 } ?: Long.MAX_VALUE))
+                        }
+                        "version", "audio", "subtitle" -> {
+                            val selected = playback.choices(action).withIndex().firstOrNull { (index, choice) -> phoneChoiceId(playback, index, choice.first) == value }
+                                ?: return@phoneMain PhoneReply("播放选项已变化，请刷新")
+                            selected.value.second.invoke()
+                        }
+                        else -> return@phoneMain PhoneReply("不支持的操作")
+                    }
+                }
+            }
+            PhoneReply("已发送操作")
+        }
+    }
+
+    private fun updateSubtitleFont(oldName: String, newName: String?) {
+        val currentChanged = prefs.getString("subtitleFont", null) == oldName
+        for (settings in (listOf(prefs, legacy, local.prefs) + accounts.cards().map { profile(it.id) }).distinct()) {
+            if (settings.getString("subtitleFont", null) != oldName) continue
+            settings.edit().putString("subtitleFont", newName).apply()
+        }
+        if (currentChanged) remotePlayback?.refreshSubtitleStyle?.invoke()
+    }
+
+    private fun phoneUpload(field: String, name: String, bytes: ByteArray): String = phoneMain {
+        if (field == "sessions") {
+            if (android.os.Build.VERSION.SDK_INT < 26) return@phoneMain "需要 Android 8.0 或更高版本"
+            if (busy || player != null || menu?.isShowing == true) return@phoneMain "请先关闭电视弹窗和播放器"
+            if (bytes.size !in 1..1048576) return@phoneMain "备份文件须在 1 MiB 以内"
+            val backup = try { JSONObject(String(bytes, Charsets.UTF_8)) }
+                catch (error: org.json.JSONException) { return@phoneMain "无法读取备份文件" }
+            if (backup.optString("format") != CovePreferences.ENCRYPTED) return@phoneMain "仅支持加密备份"
+            choices("手机发来了加密备份", listOf("取消" to {}, "断开工作台并在电视上解密" to {
+                closePhone()
+                restoreFile(backup, true)
+            }))
+            return@phoneMain "已发送，请在电视上确认"
+        }
+        if (field == "subtitle") {
+            if (!isSubtitleFile(name) || bytes.isEmpty() || bytes.size > MAX_SUBTITLE_BYTES) return@phoneMain "仅支持 8 MiB 以内的 SRT、VTT、ASS 和 SSA 字幕"
+            val playback = remotePlayback ?: return@phoneMain "电视当前没有播放"
+            playback.subtitle(name, bytes)
+            return@phoneMain "已提交字幕加载，解析结果在电视显示"
+        }
+        val file = phoneFontFile(name) ?: return@phoneMain "字体名称无效"
+        if (bytes.size !in 12..(8 * 1024 * 1024)) return@phoneMain "字体文件须在 8 MiB 以内"
+        val tag = String(bytes, 0, 4, Charsets.ISO_8859_1)
+        if (tag !in listOf("OTTO", "true", "typ1", "\u0000\u0001\u0000\u0000")) return@phoneMain "字体文件格式无效"
+        val sfnt = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.BIG_ENDIAN)
+        val tables = sfnt.getShort(4).toInt() and 0xffff
+        if (tables !in 1..4096 || 12 + tables * 16 > bytes.size) return@phoneMain "字体文件表目录无效"
+        for (table in 0 until tables) {
+            val offset = sfnt.getInt(12 + table * 16 + 8).toLong() and 0xffffffffL
+            val length = sfnt.getInt(12 + table * 16 + 12).toLong() and 0xffffffffL
+            if (offset + length > bytes.size) return@phoneMain "字体文件表目录无效"
+        }
+        if (file.exists()) return@phoneMain "同名字体已存在，请先重命名或删除"
+        fontDirectory().mkdirs()
+        file.writeBytes(bytes)
+        "字体已保存，重新播放后生效"
+    }
+
+    private var proxyDialog: Dialog? = null
+
+    @Suppress("DEPRECATION_ERROR") // Lite 使用 OkHttp 3 的连接池访问方式。
+    private fun updateProxy(editor: android.content.SharedPreferences.Editor) {
+        editor.apply()
+        AppProxy.load(network)
+        http.connectionPool().evictAll()
+    }
+
+    private fun proxySettings(address: String? = library?.server?.account?.address) {
+        val endpoint = AppProxy.endpoint
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        fun toggle(label: String, key: String, enabled: Boolean) {
+            options.add("$label · ${if (enabled) "开" else "关"}" to {
+                updateProxy(network.edit().putBoolean(key, !enabled))
+                proxySettings(address)
+            })
+        }
+        if (endpoint != null) toggle("启用代理", "proxyEnabled", AppProxy.enabled)
+        if (nodeEngine != null) {
+            options.add("Mihomo · 导入订阅" to { prompt("输入 HTTPS 订阅地址", true, ::importNodes) })
+            if (network.contains("nodeSubscription")) {
+                options.add("Mihomo · 选择节点与测速" to { importNodes(null) })
+                options.add("移除 Mihomo 订阅" to {
+                    confirmDanger("移除订阅", "删除本机保存的订阅和节点？", "移除") {
+                        val edit = network.edit().remove("nodeSubscription").remove("nodeIndex")
+                        if (AppProxy.embedded) edit.remove("useMihomo").putBoolean("proxyEnabled", false)
+                        updateProxy(edit)
+                        proxySettings(address)
+                    }
+                })
+            }
+        }
+        options.add("手动 HTTP / SOCKS5 代理" to { editProxy(address, network.getString("proxyEndpoint", null)) })
+        options.add("手机扫码填写" to ::phoneSetup)
+        toggle("播放流也走代理", "proxyMedia", AppProxy.media)
+        val uri = address?.let { java.net.URI(it) }
+        if (uri != null && !com.coveplayer.core.HttpsOrigin.isLanAddress(uri.host) && !uri.host.equals("localhost", true)) {
+            val key = AppProxy.serverKey(uri)
+            toggle("此服务器允许代理", key, network.getBoolean(key, true))
+        }
+        panel("应用内代理", options, description = listOfNotNull(
+            endpoint ?: "尚未配置，请填写可信局域网代理。",
+            uri?.let { "当前线路  ${it.rawAuthority}" },
+            "默认代理外网接口、图片、字幕与元数据。播放开关同时控制预取和下载。局域网 IP 与本机始终直连。",
+            "仅影响新请求。修改后请重新打开正在播放的影片。"
+        ).joinToString("\n"))
+        proxyDialog = menu
+    }
+
+    private fun importNodes(input: String?) {
+        submit("正在读取订阅…", {
+            val subscription = if (input == null) NodeSubscription.restore(network) else NodeSubscription.read(input)
+            subscription to subscription.names
+        }, recover = { information("Mihomo", it) }) { (subscription, names) ->
+            fun list(offset: Int) {
+                val options = mutableListOf<Pair<String, () -> Unit>>()
+                if (subscription.source.isNotEmpty()) options.add("刷新订阅" to { importNodes(subscription.source) })
+                if (offset > 0) options.add("上一页" to { list(offset - 30) })
+                for (index in offset until minOf(names.size, offset + 30)) {
+                    val label = "${index + 1} · ${names[index]}"
+                    options.add(label to {
+                        panel(label, listOf("使用此节点" to {
+                            submit("正在启动 Mihomo…", { subscription.activate(network, index) }, recover = { information("Mihomo", it) }) {
+                                updateProxy(network.edit())
+                                proxySettings()
+                            }
+                        }, "测试延迟 · gstatic" to {
+                            submit("正在测速…", { subscription.delay(index) }, recover = { information("Mihomo", it) }) {
+                                information(label, "延迟 $it ms")
+                            }
+                        }), back = { list(offset) })
+                        proxyDialog = menu
+                    })
+                }
+                if (offset + 30 < names.size) options.add("下一页" to { list(offset + 30) })
+                choices("Mihomo · ${names.size} 个节点", options)
+                proxyDialog = menu
+            }
+            list(0)
+        }
+    }
+
+    private fun editProxy(address: String?, initial: String?) {
+        val field = EditText(activity).apply {
+            setSingleLine()
+            isSaveEnabled = false
+            hint = "http://192.168.1.2:7890"
+            setText(initial.orEmpty())
+            setSelection(length())
+        }
+        panel("设置应用内代理", listOf("保存并启用" to {
+            val endpoint = ProxyEndpoint.parse(field.text.toString())
+            if (endpoint == null) {
+                android.widget.Toast.makeText(activity, "请输入有效的局域网 IP 与端口，不支持账号密码", android.widget.Toast.LENGTH_LONG).show()
+                editProxy(address, null)
+            } else {
+                updateProxy(network.edit().putString("proxyEndpoint", endpoint.label).putBoolean("useMihomo", false).putBoolean("proxyEnabled", true))
+                proxySettings(address)
+            }
+        }, "取消" to { proxySettings(address) }), input = field,
+            description = "输入 http://IP:端口 或 socks5://IP:端口。仅使用可信代理，保存后对本应用生效。")
+        proxyDialog = menu
     }
 
     private fun lanHttpOption(): Pair<String, () -> Unit> {
@@ -624,48 +1187,132 @@ class Browser(
             val enable = !lanHttpEnabled
             val message = if (enable) "仅限可信局域网 IP，HTTP 明文传输账号和密码。"
                 else "将暂停 HTTP 下载并断开当前 HTTP 连接，已保存账号会保留。"
-            panel("局域网 HTTP", listOf("取消" to {}, (if (enable) "开启" else "关闭") to {
+            val applyLanHttp = {
                 network.edit().putBoolean("lanHttp", enable).apply()
                 lanHttpEnabled = enable
+                if (formVisible) serverForm.refresh()
                 if (!enable) {
+                    closePhone()
+                    stopDlna()
                     offline.pauseHttp()
                     if (library?.server?.origin?.cleartext == true) switch(null)
                 }
                 val current = library
                 if (current != null && current.query.settings) browse(current.query, replace = true)
                 else manageAccounts()
-            }), description = message)
+            }
+            if (enable) TvDialogs.showConfirmPanel(activity, "局域网 HTTP", message, "开启",
+                reduceEffects = reduceEffects, onConfirm = applyLanHttp).also { created ->
+                menu = created
+                created.setOnDismissListener { if (menu === created) menu = null }
+            } else confirmDanger("局域网 HTTP", message, "关闭", applyLanHttp)
         }
     }
 
-    private fun findServers() {
-        submit("正在查找 Emby 和 Jellyfin…", ::discoverServers, recover = { information("发现失败", it) }) { servers ->
-            if (servers.isEmpty()) return@submit choices("局域网内没有服务器应答", listOf(
-                "重新查找" to ::findServers, "手动添加" to { switch(null) }))
+    private fun dlnaOption(): Pair<String, () -> Unit> {
+        val enabled = network.getBoolean("dlnaEnabled", false)
+        val label = if (dlna != null) "DLNA 投屏 · 开" else if (enabled) "DLNA 投屏 · 未连接" else "DLNA 投屏 · 关"
+        return label to {
+            if (!lanHttpEnabled) information("DLNA 投屏", "请先开启局域网 HTTP")
+            else choices("DLNA 投屏 · 仅在可信局域网启用", listOf("开启接收" to {
+                network.edit().putBoolean("dlnaEnabled", true).apply()
+                startDlna()
+                dlna?.let { information("DLNA 投屏已开启", "手机投屏设备列表中选择 CovePlayer TV\n${it.location}") }
+            }, "关闭接收" to {
+                network.edit().putBoolean("dlnaEnabled", false).apply()
+                stopDlna()
+                information("DLNA 投屏", "已关闭")
+            }))
+        }
+    }
+
+    private fun startDlna() {
+        if (!visible || dlna != null || !lanHttpEnabled) return
+        try {
+            val id = network.getString("dlnaId", null) ?: java.util.UUID.randomUUID().toString().also {
+                network.edit().putString("dlnaId", it).apply()
+            }
+            val name = if (activity.packageName.endsWith(".lite")) "CovePlayer TV Lite" else "CovePlayer TV"
+            dlna = DlnaRenderer(activity, name, id) { service, action, args ->
+                val task = java.util.concurrent.FutureTask {
+                    if (!visible || dlna == null) throw DlnaFault(501, "Renderer unavailable")
+                    castController.action(service, action, args)
+                }
+                activity.runOnUiThread(task)
+                try { task.get(3, java.util.concurrent.TimeUnit.SECONDS) }
+                catch (error: java.util.concurrent.ExecutionException) { throw error.cause ?: error }
+                catch (error: java.util.concurrent.TimeoutException) { task.cancel(false); throw DlnaFault(501, "Renderer busy") }
+            }
+        } catch (error: Exception) {
+            android.widget.Toast.makeText(activity, "DLNA 启动失败 · ${failureMessage(error)}", android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun stopDlna() {
+        val receiver = dlna ?: return
+        dlna = null
+        receiver.close()
+        castController.close()
+    }
+
+    private fun castOrigin(url: String): com.coveplayer.core.HttpsOrigin {
+        val uri = runCatching { java.net.URI(url) }.getOrNull()
+            ?: throw DlnaFault(714, "Illegal MIME-type or URI")
+        if (url.length > 8192 || uri.host == null || uri.userInfo != null || uri.fragment != null ||
+            uri.scheme?.lowercase() !in listOf("http", "https")) throw DlnaFault(714, "Illegal MIME-type or URI")
+        val host = uri.host.removeSurrounding("[", "]")
+        if (host.startsWith("127.") || host == "::1" || host.startsWith("169.254.") || host.equals("localhost", true))
+            throw DlnaFault(714, "Illegal URI")
+        val server = library?.server
+        if (server != null && server.origin.sameServer(url) && server.origin.allowsResource(url)) return server.origin
+        return try { com.coveplayer.core.HttpsOrigin("${uri.scheme}://${uri.rawAuthority}") { lanHttpEnabled } }
+        catch (_: Exception) { throw DlnaFault(714, "Illegal MIME-type or URI") }
+    }
+
+    private fun launchCast(item: DlnaController.Item) {
+        if (!visible || busy || dlna == null) throw DlnaFault(501, "Renderer busy")
+        val origin = castOrigin(item.url)
+        val headers = library?.server?.takeIf { it.origin.sameServer(item.url) }?.headers.orEmpty()
+        val id = java.util.UUID.randomUUID().toString()
+        val hls = Uri.parse(item.url).path.orEmpty().endsWith(".m3u8", true)
+        val stream = com.coveplayer.core.Stream(item.url, headers, hls, id, "", "", "DLNA", 0, null, null)
+        val video = Video(id, item.title, "", false, false, 0, emptyList(), "", "", null, null, null, 0L, false)
+        menu?.dismiss()
+        player?.dismiss()
+        // 等待旧播放器的关闭回调完成后，才替换当前播放窗口。
+        activity.window.decorView.post {
+            if (!visible || !castController.isPreparing(item)) return@post
+            try {
+                player = activity.showPlayer(null, stream, video, local.prefs, ::choices, ::information, ::pickSubtitle, ::prompt,
+                    settings = prefs, remoteOrigin = origin, remoteControl = { control ->
+                        updateRemotePlayback(control)
+                        castController.attached(item, control)
+                    }, onClose = { ended, error, at ->
+                        player = null
+                        menu?.dismiss()
+                        castController.closed(item, ended, error, at)
+                        if (visible && error != null && castController.isCurrent(item)) choices("投屏播放失败 · $error", listOf(
+                            "重试投屏" to { castController.action("AVTransport", "Play", mapOf("Speed" to "1")) },
+                            "返回本机媒体" to ::localMedia))
+                    }) { name, tracks, _ ->
+                    if (name == "队列") information("DLNA 队列", "由投屏设备管理上一集和下一集")
+                    else if (tracks.isEmpty()) information(name, "没有可用的$name") else choices(name, tracks)
+                }
+            } catch (error: Exception) {
+                castController.closed(item, false, failureMessage(error), 0)
+                information("投屏失败", failureMessage(error))
+            }
+        }
+    }
+
+    internal fun findServers() {
+        readMedia("正在查找 Emby 和 Jellyfin…", ::discoverServers) { servers ->
+            if (servers.isEmpty()) return@readMedia choices("局域网内没有服务器应答", listOf(
+                "重新查找" to ::findServers, "手动添加" to ::addServer))
             choices("选择服务器 · 请核对地址", servers.entries.sortedBy { it.value }.map { (address, name) ->
                 "$name · $address" to {
-                    val input = EditText(activity).apply {
-                        setSingleLine()
-                        setText(address)
-                    }
-                    panel("确认服务器地址和端口", listOf("下一步" to {
-                        val base = input.text.toString().trim().trimEnd('/')
-                        val error = try {
-                            com.coveplayer.core.HttpsOrigin(base) { lanHttpEnabled }
-                            null
-                        } catch (error: Exception) {
-                            failureMessage(error)
-                        }
-                        if (error != null) {
-                            information("服务器地址", error)
-                        } else {
-                            inputText("$base · 用户名") { user ->
-                                promptValue("$base · $user 的密码", secret = true, trim = false) { password ->
-                                    login(base, user, password)
-                                }
-                            }
-                        }
-                    }), input = input)
+                    if (!formVisible) addServer()
+                    serverForm.discover(address)
                 }
             })
         }
@@ -696,35 +1343,95 @@ class Browser(
         }, success = ::switch)
     }
 
-    private fun routes(current: Library) {
+    private class RouteCandidate(val name: String, val url: String, val savedId: String?, val active: Boolean)
+
+    private fun routeKey(url: String): String {
+        val clean = url.trim().trimEnd('/')
+        return (if (clean.endsWith("/emby", true)) clean.dropLast(5) else clean).lowercase()
+    }
+
+    private fun sameRouteUrl(first: String, second: String) = routeKey(first) == routeKey(second)
+
+    private fun routes(current: Library, duringPlayback: ((RouteCandidate) -> Unit)? = null) {
         val account = current.server.account
-        submit("正在读取线路…", { accounts.list(account) }) { saved ->
-            val options = saved.map { (id, label) ->
-                if (id == account.deviceId) "✓  $label" to { selectAccount(id, label) }
-                else label to { activate(id) }
+        submit("正在检测可用线路…", {
+            val savedMap = accounts.list(account)
+            val savedCards = accounts.cards().associateBy { it.id }
+            val discovered = if (account.jellyfin) emptyList() else {
+                val fresh = current.server.discoverRoutes()
+                if (fresh.isNotEmpty()) {
+                    discoveredRoutes[account.rootAddress] = fresh
+                    fresh
+                } else discoveredRoutes[account.rootAddress].orEmpty()
             }
-            choices("切换线路 · ${account.name}", options + listOf(
-                "测速并选择线路" to { measureRoutes(saved) },
-                "登录另一条线路" to { switch(null) }, "全部服务器与账号" to ::manageAccounts))
+            val merged = linkedMapOf<String, RouteCandidate>()
+            val currentName = discovered.firstOrNull { sameRouteUrl(it.url, account.address) }?.name
+                ?: savedCards[account.deviceId]?.label
+                ?: account.name
+            merged[routeKey(account.address)] = RouteCandidate(currentName, account.address, account.deviceId, true)
+            if (!sameRouteUrl(account.rootAddress, account.address)) {
+                val rootKey = routeKey(account.rootAddress)
+                if (rootKey !in merged) {
+                    val rootName = discovered.firstOrNull { sameRouteUrl(it.url, account.rootAddress) }?.name ?: "原始主线路"
+                    merged[rootKey] = RouteCandidate(rootName, account.rootAddress, null, false)
+                }
+            }
+            for (route in discovered) {
+                val key = routeKey(route.url)
+                if (key !in merged) merged[key] = RouteCandidate(route.name, route.url, null, false)
+            }
+            for ((id, label) in savedMap) {
+                if (id == account.deviceId) continue
+                val card = savedCards[id] ?: continue
+                val key = routeKey(card.address)
+                if (key !in merged) merged[key] = RouteCandidate(card.label.ifBlank { label }, card.address, id, false)
+            }
+            merged.values.toList()
+        }) { candidates ->
+            val options = candidates.map { candidate ->
+                val text = "${candidate.name} · ${candidate.url}"
+                when {
+                    duringPlayback != null -> (if (candidate.active) "✓  $text" else text) to { if (!candidate.active) duringPlayback(candidate) }
+                    candidate.active -> "✓  $text" to { selectAccount(account.deviceId, text) }
+                    candidate.savedId != null -> text to { activate(candidate.savedId) }
+                    else -> text to { switchToRoute(current, candidate) }
+                }
+            }
+            if (duringPlayback != null) return@submit choices("切换播放线路", options)
+            choices("切换线路 · ${account.name}（共 ${candidates.size} 条）", options + listOf(
+                "测速并选择线路" to { measureRoutes(current, candidates) },
+                "登录另一条线路" to ::addServer, "全部服务器与账号" to ::manageAccounts))
         }
     }
 
-    private class RouteResult(val id: String, val label: String, val millis: Long?, val failure: String?)
+    private fun switchToRoute(current: Library, candidate: RouteCandidate, play: ((Library) -> Unit)? = null) {
+        submit("正在验证并切换至 ${candidate.name}…", {
+            val expectedId = current.server.account.serverId.ifBlank { current.server.verifyRoute() }
+            val switched = current.server.openRoute(candidate.url, expectedId)
+            openLibrary(activity, switched, home(switched.account.deviceId))
+        }) { target ->
+            commitSource(target, route = true) { play?.invoke(target) }
+        }
+    }
 
-    private fun measureRoutes(saved: Map<String, String>) {
+    private class RouteResult(val candidate: RouteCandidate, val millis: Long?, val failure: String?)
+
+    private fun measureRoutes(current: Library, candidates: List<RouteCandidate>) {
         submit("正在测量线路响应时间…", {
+            val expectedId = current.server.account.serverId.ifBlank {
+                runCatching { current.server.verifyRoute() }.getOrDefault("")
+            }
             val workers = Executors.newFixedThreadPool(4)
             try {
-                saved.map { (id, label) ->
-                    val route = runCatching { accounts.get(id).server() }
+                candidates.map { candidate ->
                     workers.submit<RouteResult> {
                         try {
-                            val server = route.getOrThrow()
                             val start = SystemClock.elapsedRealtime()
-                            server.verifyRoute()
-                            RouteResult(id, label, SystemClock.elapsedRealtime() - start, null)
+                            if (candidate.savedId != null) accounts.get(candidate.savedId).server().verifyRoute()
+                            else current.server.openRoute(candidate.url, expectedId)
+                            RouteResult(candidate, SystemClock.elapsedRealtime() - start, null)
                         } catch (error: Exception) {
-                            RouteResult(id, label, null, failureMessage(error))
+                            RouteResult(candidate, null, failureMessage(error))
                         }
                     }
                 }.map { it.get() }.sortedBy { it.millis ?: Long.MAX_VALUE }
@@ -732,14 +1439,24 @@ class Browser(
                 workers.shutdown()
             }
         }) { results ->
+            fun apply(candidate: RouteCandidate) {
+                when {
+                    candidate.active -> selectAccount(current.server.account.deviceId, "${candidate.name} · ${candidate.url}")
+                    candidate.savedId != null -> activate(candidate.savedId)
+                    else -> switchToRoute(current, candidate)
+                }
+            }
             val options = mutableListOf<Pair<String, () -> Unit>>()
             val fastest = results.firstOrNull { it.millis != null }
-            if (fastest != null) options.add("自动选择最快线路 · ${fastest.millis} ms" to { activate(fastest.id) })
-            for (result in results) {
-                if (result.millis != null) options.add("${result.millis} ms   ${result.label}" to { activate(result.id) })
-                else options.add("${result.label} · ${result.failure}" to { selectAccount(result.id, result.label) })
+            if (fastest != null) {
+                options.add("自动选择最快线路 · ${fastest.millis} ms · ${fastest.candidate.name}" to { apply(fastest.candidate) })
             }
-            options.add("重新测速" to { measureRoutes(saved) })
+            for (result in results) {
+                val label = "${result.candidate.name} · ${result.candidate.url}"
+                if (result.millis != null) options.add("${result.millis} ms   $label" to { apply(result.candidate) })
+                else options.add("$label · ${result.failure}" to { apply(result.candidate) })
+            }
+            options.add("重新测速" to { measureRoutes(current, candidates) })
             choices("线路响应时间", options)
         }
     }
@@ -749,10 +1466,16 @@ class Browser(
             val address = EditText(activity).apply {
                 setSingleLine()
                 inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+                hint = "例如 emby.example.com 或 192.168.1.10:8096"
                 setText(account.address)
             }
             panel("编辑线路地址", listOf("下一步" to {
-                val target = address.text.toString().trim()
+                val target = try {
+                    com.coveplayer.core.HttpsOrigin.normalizeServerAddress(
+                        address.text.toString(), allowLanHttp = lanHttpEnabled)
+                } catch (error: Exception) {
+                    return@to information("服务器地址", failureMessage(error))
+                }
                 val password = EditText(activity).apply {
                     setSingleLine()
                     inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
@@ -780,6 +1503,9 @@ class Browser(
     private fun selectAccount(id: String, label: String) {
         choices(label, listOf(
             "使用此账号" to { activate(id) },
+            "应用内代理" to {
+                submit("正在读取线路…", { accounts.cards().first { it.id == id }.address }) { proxySettings(it) }
+            },
             "编辑线路地址" to { editRoute(id) },
             "修改线路名称" to {
                 val input = EditText(activity).apply {
@@ -792,27 +1518,31 @@ class Browser(
                 }, "取消" to {}), input = input)
             },
             "仅从本机移除" to {
-                submit("正在移除…", { accounts.remove(id) }) {
-                    if (library?.server?.account?.deviceId == id) switch(null)
-                    render(library, "已从本机移除")
+                confirmDanger("移除账号", "将从本机移除「$label」，不会删除服务器上的账号和数据。", "移除") {
+                    submit("正在移除…", { accounts.remove(id) }) {
+                        if (library?.server?.account?.deviceId == id) switch(null)
+                        render(library, "已从本机移除")
+                    }
                 }
             }
         ))
     }
 
     private fun logout(server: Server) {
-        submit("正在退出…", {
-            accounts.remove(server.account.deviceId)
-            try {
-                server.logout()
-                "已退出登录"
-            } catch (e: Exception) {
-                "本机已退出，服务端注销失败 · ${failureMessage(e)}"
+        confirmDanger("退出当前账号", "退出「${server.account.displayName} · ${server.account.name}」并清除本机会话？", "退出登录") {
+            submit("正在退出…", {
+                accounts.remove(server.account.deviceId)
+                try {
+                    server.logout()
+                    "已退出登录"
+                } catch (e: Exception) {
+                    "本机已退出，服务端注销失败 · ${failureMessage(e)}"
+                }
+            }) { message ->
+                history.clear()
+                queue.clear()
+                show(null, message)
             }
-        }) { message ->
-            history.clear()
-            queue.clear()
-            show(null, message)
         }
     }
 
@@ -849,6 +1579,7 @@ class Browser(
                 }
             }
             if (place != null && place.query == target) next.restore(place)
+            else if (target.settings) next.actionIndex = SettingsSection.GENERAL.focusIndex
             else if (target.home && next.resume.isNotEmpty()) next.row = 1
             else if (restoreId != null) next.focus = next.videos.indexOfFirst { it.id == restoreId }.coerceAtLeast(0)
             show(next)
@@ -865,11 +1596,12 @@ class Browser(
         prefs.edit().putString("folder-$folder", record.toString()).apply()
     }
 
-    fun openFolder(id: String, name: String) {
+    fun openFolder(id: String, name: String, collectionType: String = "") {
         if (id.isBlank()) return browse(Query(name))
         val record = JSONObject(prefs.getString("folder-$id", "{}")!!)
         fun optional(key: String) = record.optString(key).ifBlank { null }
-        val query = Query(name, folder = id, type = record.optString("type", "Movie,Series"),
+        val defaultType = folderItemTypes(collectionType) ?: "Movie,Series"
+        val query = Query(name, folder = id, type = record.optString("type", defaultType),
             sort = record.optString("sort", "DateCreated"), descending = record.optBoolean("desc", true),
             filter = optional("filter"), year = optional("year"), genre = optional("genre"), offset = record.optInt("offset"))
         browse(query, restoreId = optional("id"))
@@ -883,14 +1615,30 @@ class Browser(
     }
 
     fun back() {
-        if (busy || cancelLoading()) return
+        if (busy) return
+        if (addingServer) {
+            cancelNavigation()
+            addingServer = false
+            serverForm.stop()
+            closePhone()
+            return render(library, "")
+        }
+        if (cancelLoading()) return
         if (history.isNotEmpty()) browse(history.last().query, back = true)
         else activity.finish()
     }
 
     private fun person(person: Person) {
         val options = mutableListOf<Pair<String, () -> Unit>>()
-        if (person.id.isNotBlank()) options.add("查看作品" to { browse(Query(person.name, person = person.id)) })
+        if (person.id.isNotBlank()) options.add("查看媒体库作品" to { browse(Query(person.name, person = person.id)) })
+        if (person.tmdbId > 0) options.add("TMDB · 人物资料与作品" to {
+            queryTmdb({ BroadcastSchedule.person(person.tmdbId, it) }) { profile ->
+                panel(profile.name.ifBlank { person.name }, listOf(
+                    "查看公开作品" to { showTmdbWorks("TMDB · ${person.name}", profile.works) },
+                    "关闭" to {}
+                ), description = person.bio.ifBlank { profile.profile.ifBlank { "暂无人物简介" } })
+            }
+        })
         options.add("关闭" to {})
         panel(person.name, options, description = person.bio.ifBlank { "服务器未提供人物简介" })
     }
@@ -914,7 +1662,8 @@ class Browser(
         val input = AutoCompleteTextView(activity).apply {
             setSingleLine()
             threshold = 1
-            setDropDownBackgroundDrawable(android.graphics.drawable.ColorDrawable(0xFF17212C.toInt()))
+            setDropDownBackgroundDrawable(TvDesign.roundedRect(TvDesign.OVERLAY_ELEVATED,
+                TvDesign.virtualDp(activity, TvDesign.RADIUS_SM).toFloat(), 1, TvDesign.OUTLINE))
             dropDownHeight = (112 * resources.displayMetrics.density).toInt()
             hint = "电影、剧集或人物名称"
         }
@@ -927,7 +1676,14 @@ class Browser(
                 activity.runOnUiThread {
                     if (worker.isShutdown || input.text.toString().trim() != term) return@runOnUiThread
                     result.fold({ names ->
-                        input.setAdapter(ArrayAdapter(activity, android.R.layout.simple_dropdown_item_1line, names))
+                        input.setAdapter(object : ArrayAdapter<String>(activity, android.R.layout.simple_dropdown_item_1line, names) {
+                            override fun getView(position: Int, convertView: android.view.View?, parent: ViewGroup): android.view.View {
+                                val view = super.getView(position, convertView, parent) as TextView
+                                view.setTextColor(TvDesign.TEXT)
+                                view.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+                                return view
+                            }
+                        })
                         if (input.hasFocus() && names.isNotEmpty()) input.showDropDown()
                     }, { input.error = "补全失败 · ${failureMessage(it)}" })
                 }
@@ -949,6 +1705,8 @@ class Browser(
             }
         })
         val actions = mutableListOf<Pair<String, () -> Unit>>()
+        actions.add("手机扫码搜索" to ::phoneSetup)
+        actions.add("搜索全部服务器" to { searchAll(input.text.toString()) })
         actions.add("搜索影视" to { find(input.text.toString().trim()) })
         actions.add("搜索人物" to {
             val text = input.text.toString().trim()
@@ -963,8 +1721,10 @@ class Browser(
         if (recent.isNotEmpty() && prefs.getBoolean("rememberSearch", true)) {
             recent.forEach { term -> actions.add("最近搜索    $term" to { find(term) }) }
             actions.add("清空搜索历史" to {
-                prefs.edit().remove(historyKey).apply()
-                search()
+                confirmDanger("清空搜索历史", "将删除本机保存的全部搜索关键词。", "清空") {
+                    prefs.edit().remove(historyKey).apply()
+                    search()
+                }
             })
         }
         actions.add("取消" to {})
@@ -983,14 +1743,21 @@ class Browser(
     private val offline = OfflineVideos(activity.applicationContext)
 
     private fun downloads(selected: Int = 0) {
-        val records = offline.list()
+        val records = try {
+            offline.list().filter { accounts.allowed(it.owner.substringBefore('/')) }
+        } catch (error: ServerError) {
+            return information("下载管理", failureMessage(error))
+        }
         if (records.isEmpty()) return information("离线视频", "在电影或单集详情中选择下载原片")
         panel("下载管理 · ${records.size} 项", records.mapIndexed { index, record ->
             "${record.title} · ${record.status}" to {
                 val actions = mutableListOf<Pair<String, () -> Unit>>()
                 val active = offline.active(record)
-                if (active != null) actions.add("暂停下载" to { active.cancel() })
-                else {
+                if (offline.canPause(record)) actions.add((if (active) "暂停下载" else "暂停自动续传") to {
+                    submit("正在暂停下载…", { offline.cancel(record) },
+                        recover = { information("暂停下载", it) }) { downloads() }
+                })
+                if (!active) {
                     val entry = record.entry()
                     if (record.file.isFile) {
                         actions.add("播放" to { playLocal(entry) { downloads(index) } })
@@ -1000,19 +1767,19 @@ class Browser(
                         if (server != null && server.account.deviceId == record.owner.substringBefore('/')) {
                             actions.add("继续下载 · 不支持续传时从头开始" to {
                                 submit("正在重新获取原片…", {
-                                    offline.start(server, server.details(record.owner.substringAfter('/')))
+                                    offline.resume(server, record, server.details(record.owner.substringAfter('/')))
                                 }, recover = { information("继续下载", it) }) { downloads() }
                             })
                         } else actions.add("切换到下载账号" to ::chooseAccount)
                     }
                     actions.add("移除下载" to {
-                        choices("删除本机下载文件及记录？", listOf("取消" to {}, "删除" to {
+                        confirmDanger("移除下载", "将删除「${record.title}」的本机下载文件及记录。", "删除") {
                             submit("正在移除下载…", {
                                 offline.remove(record)
                                 for (key in listOf("queue", "history")) local.save(key, local.list(key).filter { it.key != entry.key })
                                 local.prefs.edit().remove("position-${entry.key}").apply()
                             }, recover = { information("移除失败", it) }) { downloads() }
-                        }))
+                        }
                     })
                 }
                 actions.add("刷新" to { downloads(index) })
@@ -1029,12 +1796,12 @@ class Browser(
         }
     }
 
-    private fun addRemote(protocol: String, previous: LocalMedia.Entry? = null) {
+    private fun addRemote(protocol: String, previous: LocalMedia.Entry? = null, preset: String? = null) {
         val smb = protocol == "SMB"
         val input = EditText(activity).apply {
             setSingleLine()
-            hint = if (smb) "smb://192.168.1.10/Movies/" else "https://服务器/目录/"
-            setText(previous?.uri?.toString().orEmpty())
+            hint = if (smb) "例如 192.168.1.10 或 192.168.1.10/Movies" else "https://服务器/目录/"
+            setText(preset ?: previous?.uri?.toString().orEmpty())
             setSelection(text.length)
         }
         val title = if (previous == null) "添加 $protocol" else "编辑 $protocol"
@@ -1066,8 +1833,21 @@ class Browser(
     fun localMedia() {
         val options = mutableListOf<Pair<String, () -> Unit>>()
         options.add("打开视频" to { pickVideo(false) })
+        for (root in local.storageRoots()) options.add("浏览 ${root.name}" to { openDirectory(root) })
         options.add("下载管理" to { downloads() })
         options.add("添加 SMB" to { addRemote("SMB") })
+        options.add("发现局域网 SMB" to {
+            submit("正在发现 SMB 主机…", { SmbMedia.discoverHosts(activity) }, recover = {
+                information("SMB 发现", "无法扫描当前局域网")
+            }) { hosts ->
+                if (hosts.isEmpty()) information("SMB 发现", "没有发现开放 445 端口的主机")
+                else choices("局域网 SMB 主机", hosts.map { host ->
+                    val label = listOfNotNull(host.name, host.address,
+                        host.shareCount?.let { "匿名可见共享 $it 个" }).joinToString(" · ")
+                    label to { addRemote("SMB", preset = "smb://${host.address}") }
+                })
+            }
+        })
         options.add("添加 WebDAV" to { addRemote("WebDAV") })
         if (android.os.Build.VERSION.SDK_INT >= 21) options.add("添加目录" to { pickVideo(true) })
         options.add("播放队列" to { localQueue { playLocal(it, true) } })
@@ -1121,13 +1901,14 @@ class Browser(
             val index = options.size
             val restore = { page(offset, index) }
             if (entry.folder) options.add("目录    ${entry.name}" to { openDirectory(entry, restore) })
+            else if (entry.iso) options.add(entry.name to { openIso(entry, restore) })
             else options.add(entry.name to {
                 val position = local.position(entry)
                 val actions = mutableListOf<Pair<String, () -> Unit>>()
                 if (position > 0) actions.add("继续播放 · %d:%02d".format(position / 60000, position / 1000 % 60) to {
-                    playLocal(entry, restore = restore)
+                    playLocal(entry, folder = folder, restore = restore)
                 })
-                actions.add("从头播放" to { playLocal(entry, at = 0, restore = restore) })
+                actions.add("从头播放" to { playLocal(entry, at = 0, folder = folder, restore = restore) })
                 actions.add("加入播放队列" to {
                     local.save("queue", local.list("queue") + entry)
                     restore()
@@ -1138,7 +1919,7 @@ class Browser(
         if (offset > 0) options.add("上一页" to { page(offset - 30) })
         if (offset + 30 < entries.size) options.add("下一页" to { page(offset + 30) })
         if (folder != null) {
-            val videos = entries.filterNot { it.folder }
+            val videos = entries.filterNot { it.folder || it.iso }
             if (videos.isNotEmpty()) options.add("本目录视频加入队列" to {
                 local.save("queue", local.list("queue") + videos)
                 localQueue { playLocal(it, true) }
@@ -1152,6 +1933,27 @@ class Browser(
         val path = if (folder != null && parent != null) folder.uri.lastPathSegment?.takeIf { folder.source.isEmpty() }
             ?: folder.uri.path else null
         panel("${path ?: title}   ·   $count", options, back = parent ?: ::localMedia, focusIndex = selected)
+    }
+
+    private fun queueNeighbors(keys: List<String>, current: String): ((Boolean, Boolean) -> Unit) -> java.util.concurrent.Future<*>? = { update ->
+        val index = keys.indexOf(current)
+        update(index > 0, index >= 0 && index < keys.lastIndex)
+        null
+    }
+
+    private fun strip(server: Server?, current: String, title: String, items: List<StripItem>,
+                      previous: (() -> Unit)? = null, next: (() -> Unit)? = null,
+                      ranges: (() -> Unit)? = null, play: (String) -> Unit) {
+        val playing = player ?: return
+        if (items.isEmpty()) return information(title, "没有可播放内容")
+        menu?.dismiss()
+        val dialog = PlayerStrip(activity, server, current, title, items, previous, next, ranges, {
+            playing.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_DPAD_UP))
+            playing.dispatchKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_DPAD_UP))
+        }, play)
+        menu = dialog
+        dialog.setOnDismissListener { if (menu === dialog) menu = null }
+        dialog.show()
     }
 
     private fun localQueue(start: (LocalMedia.Entry) -> Unit) {
@@ -1168,22 +1970,65 @@ class Browser(
         } })
     }
 
+    private fun resumePosition(raw: Long): Long {
+        if (raw <= 0L) return 0L
+        val backMs = prefs.getInt("resumeBackSeconds", 5) * 1000L
+        return (raw - backMs).coerceAtLeast(0L)
+    }
+
+    private fun openIso(entry: LocalMedia.Entry, restore: (() -> Unit)?) {
+        submit("正在读取蓝光镜像…", { local.isoEntries(entry) }, recover = {
+            information(entry.name, it)
+        }) { entries ->
+            if (visible) localList(entry.name, entries, parent = restore ?: ::localMedia)
+        }
+    }
+
     private fun playLocal(entry: LocalMedia.Entry, queued: Boolean = false, at: Long = local.position(entry),
+                          folder: LocalMedia.Entry? = null, resumeBack: Boolean = true,
                           restore: (() -> Unit)? = null) {
         if (!visible) return
+        if (entry.iso) return openIso(entry, restore)
+        val startAt = if (resumeBack && at > 0L) resumePosition(at) else at
         local.save("history", (listOf(entry) + local.list("history")).take(100))
-        submit("正在打开视频…", { local.stream(entry, at) }, recover = { information(entry.name, it) }) { (stream, smb) ->
-            if (visible) startLocal(entry, queued, stream, smb, restore)
+        submit("正在打开视频…", {
+            val (stream, smb) = local.stream(entry, startAt)
+            Triple(stream, smb, local.bluRayTitle(entry))
+        }, recover = { information(entry.name, it) }) { (stream, smb, title) ->
+            if (visible) startLocal(entry, queued, stream, smb, folder, restore, title)
         }
     }
 
     private fun startLocal(entry: LocalMedia.Entry, queued: Boolean, stream: com.coveplayer.core.Stream,
-                           smb: SmbMedia?, restore: (() -> Unit)?) {
-        player = activity.showPlayer(null, stream, local.video(entry, stream.positionMs), local.prefs,
-            ::choices, ::information, ::pickSubtitle, ::prompt, smb = smb, settings = prefs, onClose = { ended, error, position ->
+                           smb: SmbMedia?, folder: LocalMedia.Entry?, restore: (() -> Unit)?, title: BluRayTitle?) {
+        val sidecars = java.util.concurrent.atomic.AtomicReference<List<Pair<String, () -> java.io.InputStream>>>(emptyList())
+        var receiveXml: ((List<Pair<String, () -> java.io.InputStream>>) -> Unit)? = null
+        val activeDialog = arrayOfNulls<android.app.Dialog>(1)
+        var nextAngle: (() -> Unit)? = null
+        val dialog = activity.showPlayer(null, stream, local.video(entry, stream.positionMs, title), local.prefs,
+            ::choices, ::information, ::pickSubtitle, ::prompt, smb = smb, settings = prefs, hasQueue = local.list("queue").isNotEmpty(),
+            neighbors = if (queued) queueNeighbors(local.list("queue").map { it.key }, entry.key) else null,
+            sidecarSubtitles = { sidecars.get() }, registerXml = { receiveXml = it }, remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it }, bluRay = title,
+            remoteEpisode = if (queued) ({ forward, replace ->
+                val entries = local.list("queue")
+                val index = entries.indexOfFirst { it.key == entry.key }
+                val next = if (index < 0) null else entries.getOrNull(index + if (forward) 1 else -1)
+                if (next == null) false else {
+                    replace { playLocal(next, true, folder = folder, restore = restore) }
+                    true
+                }
+            }) else null,
+            changeAngle = { angle, position ->
+                val selected = BluRayMedia.withAngle(entry.uri, angle, BluRayMedia.playlist(entry.uri))
+                val next = LocalMedia.Entry(selected, entry.name, entry.folder, entry.source)
+                nextAngle = { playLocal(next, queued, position, folder, resumeBack = false, restore = restore) }
+                activeDialog[0]?.dismiss()
+            },
+            onClose = { ended, error, position ->
                 player = null
+                if (visible) nextAngle?.let { return@showPlayer it() }
                 menu?.dismiss()
-                if (visible && error != null) choices(error, listOf("重试" to { playLocal(entry, queued, position, restore) },
+                if (visible && error != null) choices(error, listOf("重试" to { playLocal(entry, queued, position, folder, resumeBack = false, restore = restore) },
                     "重新选择文件" to { pickVideo(false) }))
                 else if (visible && ended && queued) {
                     val entries = local.list("queue")
@@ -1194,13 +2039,65 @@ class Browser(
                     }
                 } else if (visible) restore?.invoke()
             }) { name, tracks, change ->
-                if (name == "队列") localQueue { next -> change { playLocal(next, true, restore = restore) } }
+                if (name == "浏览队列") {
+                    val entries = local.list("queue")
+                    strip(null, entry.key, "本地播放队列", entries.map { StripItem(it.key, it.name) }) { key ->
+                        val next = entries.first { it.key == key }
+                        change { playLocal(next, true, folder = folder, restore = restore) }
+                    }
+                } else if (name == "队列") localQueue { next -> change { playLocal(next, true, folder = folder, restore = restore) } }
                 else if (tracks.isEmpty()) information(name, "没有可用的$name")
                 else choices(name, tracks)
             }
+        activeDialog[0] = dialog
+        player = dialog
+        browsing.execute {
+            val found = local.siblingSubtitles(entry, folder)
+            if (found.isEmpty()) return@execute
+            val (xml, subtitles) = found.partition { it.first.endsWith(".xml", true) }
+            sidecars.set(subtitles)
+            activity.runOnUiThread {
+                if (visible && activeDialog[0]?.isShowing == true && player === activeDialog[0]) {
+                    if (xml.isNotEmpty()) receiveXml?.invoke(xml)
+                    if (subtitles.isEmpty()) return@runOnUiThread
+                    android.widget.Toast.makeText(activity,
+                        "发现 ${subtitles.size} 条同目录字幕，可在「字幕」中切换", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 
     internal fun homeShortcuts(current: Library) = choices("更多", actions(current))
+
+    private fun libraryStatistics(server: Server) {
+        submit("正在读取媒体库统计…", { server.libraryCounts() },
+            recover = { information("媒体库统计", it) }) { counts ->
+            if (counts.isEmpty()) information("媒体库统计", "服务器没有提供统计数据")
+            else information("媒体库统计", counts.entries.joinToString("\n") { (key, value) ->
+                val label = when (key) {
+                    "movies" -> "电影"
+                    "series" -> "剧集"
+                    "episodes" -> "单集"
+                    "songs" -> "歌曲"
+                    "albums" -> "专辑"
+                    "videos" -> "视频"
+                    else -> key
+                }
+                "$label  $value"
+            })
+        }
+    }
+
+    /** 播放对话框仍在显示时由宿主 Activity 请求进入系统画中画。 */
+    internal fun enterPictureInPicture(): Boolean {
+        if (accounts.unlocked || player?.isShowing != true || menu?.isShowing == true || android.os.Build.VERSION.SDK_INT < 26 ||
+            !activity.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) return false
+        return runCatching {
+            val params = android.app.PictureInPictureParams.Builder()
+                .setAspectRatio(android.util.Rational(16, 9)).build()
+            activity.enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+    }
 
     internal fun openLibraries() {
         val current = library ?: return
@@ -1226,6 +2123,97 @@ class Browser(
         show(current.resourcePage())
     }
 
+    internal fun openDownloads() = downloads()
+
+    internal fun openRoutes() { library?.let(::routes) }
+
+    internal fun cacheServerName(id: String, name: String) {
+        runCatching { accounts.updateServerName(id, name) }
+    }
+
+    internal fun openHomeFromResource() {
+        val current = library ?: return
+        rememberFolder()
+        readMedia("正在刷新…", { current.load(home(current.server.account.deviceId)) }, ::switch)
+    }
+
+    internal fun editServerCard(id: String, label: String) = selectAccount(id, label)
+
+    internal fun editAccountAddress(id: String) = editRoute(id)
+
+    internal fun renameAccountCard(id: String) {
+        val input = EditText(activity).apply {
+            setSingleLine()
+            hint = "留空恢复账号名"
+        }
+        panel("修改显示名称", listOf("保存" to {
+            val name = input.text.toString()
+            submit("正在保存…", { accounts.rename(id, name) }) {
+                val current = library
+                if (current != null && current.query.resources) show(current.resourcePage())
+                else manageAccounts()
+            }
+        }, "取消" to {}), input = input)
+    }
+
+    internal fun removeAccountCard(id: String, label: String) {
+        confirmDanger("删除服务器卡片", "将从本机移除「$label」，不会删除服务器上的账号和数据。", "删除") {
+            submit("正在移除…", { accounts.remove(id) }) {
+                val current = library
+                when {
+                    current?.server?.account?.deviceId == id -> switch(null)
+                    current != null && current.query.resources -> show(current.resourcePage(), "已从本机移除")
+                    else -> render(current, "已从本机移除")
+                }
+            }
+        }
+    }
+
+    internal fun browseSection(query: Query) = browse(query)
+
+    internal fun searchHistory(): List<String> {
+        if (!prefs.getBoolean("rememberSearch", true)) return emptyList()
+        val saved = JSONArray(prefs.getString("searchHistory", "[]")!!)
+        return List(saved.length()) { saved.getString(it) }
+    }
+
+    internal fun rememberSearchTerm(term: String) {
+        val clean = term.trim()
+        if (clean.isEmpty() || !prefs.getBoolean("rememberSearch", true)) return
+        val saved = JSONArray(prefs.getString("searchHistory", "[]")!!)
+        val recent = List(saved.length()) { saved.getString(it) }
+        val updated = listOf(clean) + recent.filterNot { it.equals(clean, ignoreCase = true) }
+        prefs.edit().putString("searchHistory", JSONArray(updated.take(8)).toString()).apply()
+    }
+
+    internal fun clearSearchHistory(onCleared: () -> Unit = {}) {
+        confirmDanger("清空搜索历史", "将删除本机保存的全部搜索关键词。", "清空") {
+            prefs.edit().remove("searchHistory").apply()
+            onCleared()
+        }
+    }
+
+    internal fun searchPeople(term: String) {
+        val text = term.trim()
+        val server = library?.server ?: return
+        if (text.isEmpty()) return render(library, "请输入人物姓名")
+        rememberSearchTerm(text)
+        submit("正在搜索人物…", { server.people(text) }) { people ->
+            choices("人物", people.map { value -> value.name to { person(value) } })
+        }
+    }
+
+    internal fun openSearchPage() {
+        val current = library ?: return
+        if (fullScreenSearch) {
+            if (current.query.searchPage) return
+            history.add(current.place())
+            show(current.searchPage())
+        } else {
+            search()
+        }
+    }
+
     fun navigation(): List<Pair<String, () -> Unit>> = listOf(
         "首页" to {
             val current = library
@@ -1234,7 +2222,7 @@ class Browser(
         },
         "资源库" to ::openResources,
         "收藏" to { browse(Query("我的收藏", favorites = true)) },
-        "搜索" to ::search,
+        "搜索" to ::openSearchPage,
         "设置" to { browse(Query("设置", settings = true)) }
     )
 
@@ -1277,10 +2265,10 @@ class Browser(
             }
         }
         choices("播放队列 · ${queue.size}", options + ("清空队列" to {
-            choices("清空播放队列？", listOf("取消" to {}, "清空" to {
+            confirmDanger("清空播放队列", "将清空当前全部 ${queue.size} 个待播项目。", "清空") {
                 queue.clear()
                 saveQueue(current)
-            }))
+            }
         }))
     }
 
@@ -1316,7 +2304,7 @@ class Browser(
         if (code != IMPORT_ACCOUNTS && account == null) return
         if (code == EXPORT_WITH_MEDIA && account?.serverId.isNullOrBlank()) return information("导出失败", "当前账号缺少服务器编号")
         backupOwner = account?.deviceId
-        val export = code == EXPORT_PREFERENCES || code == EXPORT_WITH_MEDIA
+        val export = code == EXPORT_ACCOUNTS || code == EXPORT_PREFERENCES || code == EXPORT_WITH_MEDIA
         val action = if (export) Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT
         val intent = Intent(action).addCategory(Intent.CATEGORY_OPENABLE)
             .setType(if (export) "application/json" else "*/*")
@@ -1343,7 +2331,24 @@ class Browser(
 
     private fun coveAccounts(servers: List<CovePreferences.ServerEntry>) {
         if (servers.isEmpty()) return information("添加账号", "备份中没有符合当前连接设置的 Emby 或 Jellyfin 账号")
-        choices("选择账号并重新登录", servers.map { entry ->
+        val sessions = servers.filter { it.token.isNotBlank() }
+        val batch = if (sessions.isEmpty()) emptyList() else listOf("批量验证并导入全部会话（${sessions.size}）" to {
+            panel("将向备份中列出的服务器验证登录会话，仅导入可信文件", listOf("取消" to {}, "验证并添加" to {
+                submit("正在验证会话…", {
+                    sessions.mapIndexed { index, entry ->
+                        val status = try {
+                            val account = com.coveplayer.core.Account(entry.address, java.util.UUID.randomUUID().toString(),
+                                entry.user, entry.name, entry.token, entry.jellyfin)
+                            account.server().verifySession()
+                            accounts.select(account, importing = true)
+                            "已添加"
+                        } catch (error: Exception) { failureMessage(error) }
+                        "${index + 1} · $status"
+                    }.joinToString("\n")
+                }) { result -> panel("迁移结果", listOf("管理账号" to ::manageAccounts), description = result) }
+            }), description = sessions.joinToString("\n") { it.address })
+        })
+        choices("批量迁移或选择账号重新登录", batch + servers.map { entry ->
             "${entry.name} · ${entry.address}" to {
                 promptValue("${entry.address} · 输入 ${entry.name} 的登录密码", secret = true, trim = false) { password ->
                     submit("正在登录…", {
@@ -1395,10 +2400,10 @@ class Browser(
         }
         if (end < records.length()) options.add("下一页" to { coveHistory(current, records, end) })
         options.add("清除本机原版观看记录" to {
-            choices("清除已导入的 ${records.length()} 条记录？", listOf("取消" to {}, "清除" to {
+            confirmDanger("清除观看记录", "将清除已导入的 ${records.length()} 条本机观看记录。", "清除") {
                 prefs.edit().remove("coveHistory").apply()
                 browse(current.query, replace = true)
-            }))
+            }
         })
         choices("原版观看记录 · ${start + 1}–$end / ${records.length()}", options)
     }
@@ -1525,6 +2530,83 @@ class Browser(
         } })
     }
 
+    private fun configureService(store: android.content.SharedPreferences, name: String) {
+        val fields = MediaServices.fields.getValue(name)
+        val values = JSONArray()
+        fun read(index: Int) {
+            if (index == fields.size) {
+                submit("正在保存…", { MediaServices.save(store, name, values) }, recover = { information(name, it) }) {
+                    information(name, if (MediaServices.sessionOnly) "仅在本次运行期间有效" else "已保存，首次请求时验证授权")
+                }
+                return
+            }
+            promptValue("$name · ${fields[index]}", true, trim = fields[index] != "密码") { value ->
+                if (value.isBlank()) information(name, "内容不能为空") else { values.put(value); read(index + 1) }
+            }
+        }
+        val existing = MediaServices.configured(store, name)
+        panel(name, listOf((if (existing) "重新配置" else "输入凭据") to { read(0) }) +
+            if (existing) listOf("停用并删除凭据" to {
+                submit("正在停用…", { MediaServices.save(store, name, null) }, recover = { information(name, it) }) { information(name, "已停用") }
+            }) else emptyList(),
+            description = if (name == "SIMKL") "保存后自动向 SIMKL 上报播放标识与进度。令牌到期后需重新配置。"
+                else "仅在手动搜索字幕时连接此服务，下载可能消耗账号额度。")
+    }
+
+    private fun bangumiAccount(current: Library) {
+        val settings = prefs
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.add("连接账号 · bgm.tv/demo/access-token" to {
+            prompt("输入 Bangumi 个人访问令牌", true) { token ->
+                submit("正在验证 Bangumi…", { BangumiSync.connect(settings, current.server.account.deviceId, token) },
+                    recover = { information("Bangumi", it) }) { user ->
+                    information("已连接 $user", "在剧集详情的更多操作中绑定对应季。绑定后，完整观看的正片会自动同步为看过。")
+                }
+            }
+        })
+        if (settings.contains("bgmAccess")) options.add("断开连接并清除分季绑定" to {
+            confirmDanger("断开 Bangumi", "删除本机授权和本账号的分季绑定？", "断开") {
+                val edit = settings.edit().remove("bgmAccess").remove("bgmUser")
+                settings.all.keys.filter { it.startsWith("bgmSeason-") }.forEach { edit.remove(it) }
+                edit.apply()
+                bangumiAccount(current)
+            }
+        })
+        choices("Bangumi · ${settings.getString("bgmUser", "未连接")}", options)
+    }
+
+    private fun bindBangumi(current: Library, series: String, season: Int, episode: Int) {
+        val settings = prefs
+        if (!settings.contains("bgmAccess")) return bangumiAccount(current)
+        if (season <= 0) return inputText("输入媒体库中的季号（正片）") { text ->
+            val n = text.toIntOrNull()
+            if (n == null || n <= 0) information("Bangumi", "请输入正整数") else bindBangumi(current, series, n, 0)
+        }
+        val key = "bgmSeason-$series-$season"
+        val bound = settings.getInt(key, 0)
+        val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.add("绑定条目并开启完播同步" to {
+            inputText("输入 Bangumi 条目 ID 或条目网址") { text ->
+                val subject = text.trimEnd('/').substringAfterLast('/').toIntOrNull()
+                if (subject == null || subject <= 0) return@inputText information("Bangumi", "条目 ID 无效")
+                submit("正在核对动画…", { BroadcastSchedule.bangumiTitle(subject) }, recover = { information("Bangumi", it) }) { title ->
+                    panel("绑定第 $season 季 · $title", listOf("确认绑定" to {
+                        settings.edit().putInt(key, subject).apply()
+                        information("Bangumi", "第 $season 季已绑定 $title")
+                    }, "取消" to {}), description = "请确认已收藏该条目且正片集号一致。完播后将自动在 Bangumi 标为看过。")
+                }
+            }
+        })
+        if (bound > 0) {
+            if (episode > 0) options.add("同步第 $episode 集为看过" to {
+                submit("正在同步…", { BangumiSync.mark(settings, current.server.account.deviceId, bound, episode) },
+                    recover = { information("Bangumi", it) }) { information("Bangumi", "同步成功") }
+            })
+            options.add("解除绑定 · $bound" to { settings.edit().remove(key).apply() })
+        }
+        choices("Bangumi · 第 $season 季", options)
+    }
+
     private fun bangumi() {
         submit("正在查询 Bangumi 周播节目…", { BroadcastSchedule.bangumiWeek() },
             recover = { information("Bangumi", it) }) { week ->
@@ -1537,12 +2619,39 @@ class Browser(
                         show.title to {
                             submit("正在读取分集日期…", { BroadcastSchedule.bangumiEpisodes(show.id) },
                                 recover = { information("Bangumi", it) }) { entries ->
-                                schedule(show.title, entries) { browse(Query(show.title, search = show.title, type = "Series")) }
+                                library?.let { matchSchedule(it, show, entries) }
                             }
                         }
                     })
                 }
             })
+        }
+    }
+
+    private fun matchSchedule(current: Library, show: Programme, entries: List<Broadcast>) {
+        val query = Query(show.title, search = show.title, type = "Series")
+        val settings = prefs
+        submit("正在匹配当前媒体库…", {
+            val binding = settings.all.entries.singleOrNull { it.key.startsWith("bgmSeason-") && it.value == show.id }
+            val series = binding?.key?.removePrefix("bgmSeason-")?.substringBeforeLast('-')
+                ?: current.server.browse(query).videos.singleOrNull { it.title.equals(show.title, true) }?.id
+            val season = binding?.key?.substringAfterLast('-')?.toIntOrNull()
+            val matches = mutableListOf<Video>()
+            if (series != null) {
+                var offset = 0
+                do {
+                    val page = current.server.browse(Query(seriesId = series, offset = offset), 100)
+                    matches += page.videos.filter { if (season == null) it.seasonNumber > 0 else it.seasonNumber == season }
+                    offset += page.videos.size
+                } while (page.hasMore)
+            }
+            matches.groupBy { it.episodeNumber }.mapValues { it.value.singleOrNull() }
+        }, recover = { message ->
+            schedule("${show.title} · 匹配失败 · $message", entries) { browse(query) }
+        }) { matches ->
+            schedule(show.title, entries.map { entry ->
+                if (matches[entry.number] == null) entry else Broadcast(entry.date, 0, entry.number, "库内可播 · ${entry.title}")
+            }) { entry -> matches[entry.number]?.let { playFeature(current, it) } ?: browse(query) }
         }
     }
 
@@ -1594,12 +2703,30 @@ class Browser(
     }
 
     private fun <T> queryTmdb(action: (String) -> T, success: (T) -> Unit) {
-        val stored = prefs.getString("tmdbToken", null) ?: return configureTmdb { queryTmdb(action, success) }
+        val stored = prefs.getString("tmdbToken", services.tmdbToken) ?: return configureTmdb { queryTmdb(action, success) }
         val encrypted = prefs.getBoolean("tmdbEncrypted", false)
         submit("正在查询 TMDB…", {
             val token = if (encrypted) TokenKey.decrypt("tmdb", stored) else stored
             action(token)
         }, recover = { information("TMDB", it) }, success = success)
+    }
+
+    fun tmdbDiscovery() {
+        choices("TMDB 公开发现", TmdbShelf.values().map { shelf ->
+            shelf.label to {
+                queryTmdb({ BroadcastSchedule.discover(shelf, it) }) { works ->
+                    showTmdbWorks("TMDB · ${shelf.label}", works)
+                }
+            }
+        })
+    }
+
+    private fun showTmdbWorks(title: String, works: List<TmdbWork>) {
+        if (works.isEmpty()) return information(title, "暂无可显示的作品")
+        choices(title, works.map { work ->
+            work.label to { information(work.title, listOf(work.date, work.overview.ifBlank { "TMDB 暂无简介" })
+                .filter { it.isNotBlank() }.joinToString("\n\n")) }
+        })
     }
 
     private fun tmdbSchedule(current: Library, series: Video) {
@@ -1647,7 +2774,7 @@ class Browser(
                 return@prompt
             }
             val edit = prefs.edit()
-            if (id != prefs.getString("traktClientId", null)) edit.remove("traktAccount").remove("traktEncrypted")
+            if (id != services.traktId(prefs)) edit.remove("traktAccount").remove("traktEncrypted")
             edit.putString("traktClientId", id).apply()
             calendar(trakt = true)
         }
@@ -1655,8 +2782,8 @@ class Browser(
 
     private fun connectTrakt(clientId: String, offset: Int) {
         val account = TraktAccount(prefs, clientId)
-        prompt("输入自己的 Trakt Client Secret", true) { secret ->
-            if (secret.isBlank()) return@prompt information("Trakt", "Client Secret 不能为空")
+        fun authorize(secret: String) {
+            if (secret.isBlank()) return information("Trakt", "Client Secret 不能为空")
             submit("正在申请设备码…", account::begin, recover = { information("Trakt", it) }) { activation ->
                 fun showCode(message: String) {
                     if (!visible) return
@@ -1671,10 +2798,12 @@ class Browser(
                 showCode("连接个人日历")
             }
         }
+        val secret = services.traktSecret(clientId)
+        if (secret != null) authorize(secret) else prompt("输入自己的 Trakt Client Secret", true, ::authorize)
     }
 
     private fun calendar(offset: Int = 0, trakt: Boolean = false, mine: Boolean = false) {
-        val clientId = if (trakt) prefs.getString("traktClientId", null) ?: return configureTrakt() else null
+        val clientId = if (trakt) services.traktId(prefs) ?: return configureTrakt() else null
         val day = java.util.Calendar.getInstance()
         day.add(java.util.Calendar.DAY_OF_YEAR, offset - 3)
         val format = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
@@ -1711,7 +2840,7 @@ class Browser(
                 options.add("连接我的日历" to { connectTrakt(clientId, offset) })
             }
             options.add("更换 Client ID" to ::configureTrakt)
-            options.add("清除 Client ID" to {
+            if (prefs.contains("traktClientId")) options.add((if (services.traktId == null) "清除 Client ID" else "恢复内置 Client ID 并断开授权") to {
                 prefs.edit().remove("traktClientId").remove("traktAccount").remove("traktEncrypted").apply()
                 calendar(offset)
             })
@@ -1757,6 +2886,7 @@ class Browser(
         submit("正在更新观看状态…", {
             current.server.setPlayed(item, !item.played)
             current.cache.changed(item.copy(played = !item.played, positionMs = 0))
+            TvSystemSync.playback(activity, current.server.account, item.copy(positionMs = 0))
         }) {
             browse(current.query, replace = true)
         }
@@ -1764,19 +2894,100 @@ class Browser(
 
     fun showCredit(current: Library, credit: Person) {
         submit("正在查找人物…", { current.server.people(credit.name) }, recover = { error ->
-            person(Person(credit.id, credit.name, bio = error))
+            person(credit.copy(bio = credit.bio.ifBlank { error }))
         }) { results ->
             val matched = if (credit.id.isNotBlank()) results.find { it.id == credit.id }
                 else results.singleOrNull { it.name.equals(credit.name, true) }
-            person(matched ?: credit)
+            person(matched?.copy(role = credit.role, tmdbId = matched.tmdbId.takeIf { it > 0 } ?: credit.tmdbId) ?: credit)
         }
     }
 
-    fun detailExtras(current: Library, item: Video, source: String?): List<Pair<String, () -> Unit>> {
+    // 只有切换仍然有效时才提交账号或线路选择。
+    private fun commitSource(target: Library, route: Boolean, open: () -> Unit) {
+        try {
+            if (route) accounts.switchRoute(target.server.account) else accounts.select(target.server.account)
+        } catch (error: Exception) {
+            target.cache.close()
+            playbackHost.abortPending()
+            return information("切换失败", failureMessage(error))
+        }
+        switch(target)
+        if (visible) open()
+    }
+
+    private fun matchingSources(current: Library, item: Video): List<Pair<Accounts.Card, Result<List<Video>>>> {
+        val series = lazy { item.seriesId?.let { current.server.details(it) } }
+        return accounts.cards().filter { it.id != current.server.account.deviceId }.map { card ->
+            card to browsing.submit<List<Video>> {
+                val server = accounts.get(card.id).server()
+                val direct = server.counterparts(item)
+                if (direct.isNotEmpty() || item.kind != "Episode" || item.episodeNumber <= 0) direct
+                else series.value?.let { parent ->
+                    server.counterparts(parent).mapNotNull { show ->
+                        server.matchEpisode(show.id, item.seasonNumber, item.episodeNumber)
+                    }
+                }.orEmpty()
+            }
+        }.map { (card, future) -> card to runCatching { future.get() } }
+    }
+
+    private fun sourceError(error: Throwable?, fallback: String): String {
+        val cause = (error as? java.util.concurrent.ExecutionException)?.cause ?: error
+        return when ((cause as? ServerError)?.status) {
+            401 -> "会话已失效，请重新登录"
+            403 -> "没有访问权限"
+            429 -> "请求频繁，请稍后重试"
+            else -> fallback
+        }
+    }
+
+    private fun otherSources(current: Library, item: Video, replace: (((Long) -> Unit) -> Unit)? = null) {
+        val active = player
+        submit("正在按媒体标识匹配…", { matchingSources(current, item) }) { results ->
+            if (library?.server !== current.server || !visible || (replace != null && (active !== player || active?.isShowing != true))) return@submit
+            val options = mutableListOf<Pair<String, () -> Unit>>()
+            val errors = mutableListOf<String>()
+            for ((card, result) in results) {
+                val label = card.serverName.ifBlank { card.label }
+                if (result.isFailure) errors.add("$label · " + sourceError(result.exceptionOrNull(), "查询失败"))
+                for (match in result.getOrNull().orEmpty()) {
+                    val versions = match.sources.map { it.id to it.format.ifBlank { it.name } }.ifEmpty { listOf(null to match.title) }
+                    for ((version, format) in versions) options.add("$label · ${card.user} · $format" to {
+                        fun launch(at: Long) {
+                            submit("正在切换片源…", {
+                                openLibrary(activity, accounts.get(card.id).server(), home(card.id))
+                            }) { target ->
+                                commitSource(target, route = false) {
+                                    if (item.series) select(match) else episode(target, match.id, resumeAt = at, version = version)
+                                }
+                            }
+                        }
+                        if (replace == null) launch(item.positionMs) else replace(::launch)
+                    })
+                }
+            }
+            val title = "其他服务器片源"
+            if (options.isEmpty()) {
+                if (results.any { it.second.isSuccess } || results.isEmpty()) errors.add("没有匹配的媒体标识与季集号")
+                information(title, errors.joinToString("\n"))
+            }
+            else panel(title, options, description = errors.takeIf { it.isNotEmpty() }?.joinToString("\n"))
+        }
+    }
+
+    fun detailExtras(current: Library, item: Video, source: String?, fromPoster: Boolean = false): List<Pair<String, () -> Unit>> {
         val options = mutableListOf<Pair<String, () -> Unit>>()
+        if (!fromPoster && item.kind in listOf("Episode", "Movie", "Series")) {
+            options.add("其他服务器片源" to { otherSources(current, item) })
+        }
+        val showId = if (item.series) item.id else item.seriesId
+        if (android.os.Build.VERSION.SDK_INT >= 23 && showId != null && !fromPoster) {
+            options.add("Bangumi · 分季同步" to { bindBangumi(current, showId, item.seasonNumber, item.episodeNumber) })
+        }
         if (item.series && item.tvdbId > 0) options.add("TVmaze · 分集播出日期" to { seriesSchedule(current, item) })
         if (item.series && item.tmdbId > 0) options.add("TMDB · 按季查看播出日期" to { tmdbSchedule(current, item) })
         if (!item.series) {
+            if (castSender != null) options.add("投屏到 Google Cast" to { cast(current, item, source, item.positionMs) })
             if (item.positionMs > 0) options.add("从头播放" to { play(current, item, source, position = 0) })
             options.add("加入播放队列" to {
                 if (item.id !in queue) {
@@ -1792,21 +3003,113 @@ class Browser(
                 }))
             })
             if (item.positionMs > 0) options.add("移出继续观看" to {
-                val title = if (current.server.account.jellyfin) "清零此影片的续播进度？" else "从继续观看中隐藏此影片？"
-                choices(title, listOf("取消" to {}, "确定" to {
+                val message = if (current.server.account.jellyfin) "清零「${item.title}」的续播进度？" else "从继续观看中隐藏「${item.title}」？"
+                confirmDanger("移出继续观看", message, "确定移出") {
                     submit("正在更新继续观看…", {
                         current.server.hideFromResume(item)
                         current.cache.changed(item.copy(positionMs = 0))
+                        TvSystemSync.playback(activity, current.server.account, item.copy(positionMs = 0))
                     }) {
-                        if (history.isNotEmpty()) back() else browse(current.query, replace = true)
+                        if (!fromPoster && history.isNotEmpty()) back() else browse(current.query, replace = true)
                     }
-                }))
+                }
             })
         }
         return options
     }
 
+    private fun cast(current: Library, item: Video, source: String?, position: Long,
+                     audio: Int? = null, subtitle: Int? = null, fromPlayer: Dialog? = null) {
+        val sender = castSender ?: return
+        val server = current.server
+        val profile = prefs
+        val app = activity.applicationContext
+        fun valid() = visible && library?.server === server &&
+            if (fromPlayer != null) player === fromPlayer else library?.item?.id == item.id
+        fun feedback(message: String) {
+            if (visible && library?.server === server) {
+                android.widget.Toast.makeText(app, message, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
+        submit("正在准备 Google Cast…", {
+            server.castPlayback(item.copy(positionMs = position), source, audio, subtitle)
+        }, recover = ::feedback) { (stream, url) ->
+            if (!valid()) return@submit
+            sender.send(url, item.title, stream.positionMs, ready = {
+                if (!valid()) false else {
+                    fromPlayer?.dismiss()
+                    true
+                }
+            }, feedback = ::feedback) { event, at, duration, paused, completed ->
+                // 本机播放器的结束上报先入队，再开始上报接收设备的会话。
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    requests.execute {
+                        val updated = item.copy(positionMs = if (completed) 0 else at,
+                            durationMs = duration.takeIf { it > 0 } ?: item.durationMs, played = item.played || completed)
+                        try {
+                            val saved = playbackDatabase.record(server.account, item, stream.sourceId, at,
+                                updated.durationMs, completed, paused)
+                            server.report(stream, event, at, paused)
+                            if (saved != null) playbackDatabase.reported(server.account, item.id, saved)
+                            val trakt = TraktSync(app, profile)
+                            if (completed) trakt.completed(item)
+                            else if (updated.durationMs > 0) trakt.scrobble(item, at, updated.durationMs, when (event) {
+                                com.coveplayer.core.Event.START -> "start"
+                                com.coveplayer.core.Event.PROGRESS -> if (paused) "pause" else "start"
+                                com.coveplayer.core.Event.STOP -> "stop"
+                            })
+                        } catch (_: Exception) {
+                            if (event != com.coveplayer.core.Event.PROGRESS) {
+                                activity.runOnUiThread { feedback("Google Cast 进度同步失败") }
+                            }
+                        }
+                        if (event == com.coveplayer.core.Event.STOP) {
+                            current.cache.changed(updated)
+                            TvSystemSync.playback(app, server.account, updated)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     internal val homeRows get() = HomeRows(prefs)
+
+    internal fun loadHomeFolders(current: Library, display: (List<Folder>) -> Unit) {
+        browsing.execute {
+            val read = current.cache.Read(allowStale = true)
+            val first = runCatching { read.folders().distinctBy { it.id } }
+            activity.runOnUiThread {
+                if (library !== current || !visible) return@runOnUiThread
+                first.onSuccess(display)
+            }
+            if (first.isSuccess && read.stale) {
+                val next = runCatching { current.cache.Read().folders().distinctBy { it.id } }
+                activity.runOnUiThread {
+                    if (library !== current || !visible) return@runOnUiThread
+                    next.onSuccess { if (it != first.getOrNull()) display(it) }
+                }
+            }
+        }
+    }
+
+    internal fun loadFolderShelf(current: Library, folder: Folder, display: (Result<List<Video>>) -> Unit) {
+        val rows = homeRows
+        browsing.execute {
+            val read = current.cache.Read(allowStale = true)
+            val first = runCatching { rows.loadFolder(folder, current, read) }
+            activity.runOnUiThread { display(first) }
+            if (first.isSuccess && read.stale) {
+                val next = runCatching { rows.loadFolder(folder, current) }
+                activity.runOnUiThread {
+                    if (library !== current || !visible) return@runOnUiThread
+                    next.onFailure { error ->
+                        android.widget.Toast.makeText(activity, "刷新失败 · ${failureMessage(error)}", android.widget.Toast.LENGTH_SHORT).show()
+                    }.onSuccess { if (it != first.getOrNull()) display(next) }
+                }
+            }
+        }
+    }
 
     internal fun loadShelf(current: Library, row: Section, display: (Result<List<Video>>) -> Unit) {
         val rows = homeRows
@@ -1827,6 +3130,44 @@ class Browser(
     }
     val reduceEffects get() = activity.reducedMemory() || prefs.getBoolean("reduceEffects", false)
 
+    internal fun carousel(current: Library): List<Video> {
+        val store = profile(current.server.account.deviceId)
+        val excluded = store.getStringSet("carouselFolders", emptySet()).orEmpty()
+        val ratings = store.getString("carouselRatings", "").orEmpty().split(',', '，').map { it.trim().uppercase() }
+        val types = store.getStringSet("carouselTypes", emptySet()).orEmpty()
+        val videos = if (excluded.isEmpty()) current.videos + current.resume else {
+            val read = current.cache.Read()
+            val rows = HomeRows(store)
+            read.folders().filterNot { it.id in excluded }.flatMap { rows.loadFolder(it, current, read) }
+        }
+        return videos.filterNot { it.kind in types || it.officialRating.trim().uppercase().ifBlank { "未分级" } in ratings }
+            .distinctBy { it.seriesId ?: it.id }.sortedByDescending { it.background != null }.take(7)
+    }
+
+    private fun carouselRules(current: Library) {
+        fun select(key: String, entries: List<Pair<String, String>>) {
+            val excluded = prefs.getStringSet(key, emptySet()).orEmpty()
+            choices("勾选后从轮播排除", entries.map { (id, name) ->
+                (if (id in excluded) "✓  $name" else name) to {
+                    prefs.edit().putStringSet(key, if (id in excluded) excluded - id else excluded + id).apply()
+                    select(key, entries)
+                }
+            })
+        }
+        choices("仅影响首页轮播", listOf(
+            "按媒体库排除" to { submit("读取媒体库…", { current.cache.Read().folders() }) { folders ->
+                select("carouselFolders", folders.map { it.id to it.name })
+            } },
+            "按类型排除" to { select("carouselTypes", listOf("Movie" to "电影", "Series" to "剧集", "Episode" to "单集")) },
+            "分级 · ${prefs.getString("carouselRatings", "").orEmpty().ifBlank { "无" }}" to {
+                inputText("排除分级，例如 R,NC-17,TV-MA,未分级，留空清除") {
+                    prefs.edit().putString("carouselRatings", it).apply()
+                }
+            }, "清除全部排除规则" to {
+                prefs.edit().remove("carouselFolders").remove("carouselRatings").remove("carouselTypes").apply()
+            }))
+    }
+
     internal fun settings(current: Library): List<SettingsGroup> {
         fun reload() = browse(current.query, replace = true)
         fun toggle(label: String, key: String, default: Boolean = false): Pair<String, () -> Unit> {
@@ -1836,16 +3177,23 @@ class Browser(
                 reload()
             }
         }
-        val account = listOf("管理服务器与账号" to ::manageAccounts, "手机扫码配置" to ::phoneSetup,
+        val account = listOf("隐藏空间" to { privateSpace() }, "管理服务器与账号" to ::manageAccounts, "手机扫码配置" to ::phoneSetup,
             "切换线路" to { routes(current) }, "退出当前账号" to { logout(current.server) })
-        val home = listOf("推荐来源 · ${home(current.server.account.deviceId).title}" to {
+        val home = mutableListOf<Pair<String, () -> Unit>>("推荐来源 · ${home(current.server.account.deviceId).title}" to {
             choices("推荐来源", homeTypes.map { (type, label) ->
                 label to {
                     prefs.edit().putString("homeType", type).apply()
                     reload()
                 }
             })
-        }, toggle("续播推荐", "homeResume", true), "栏目排序与显示" to { homeRows.edit(::choices) })
+        }, toggle("续播推荐", "homeResume", true), toggle("继续观看直接播放", "directResume"), "栏目排序与显示" to { homeRows.edit(::choices) })
+        if (activity is AggregatePresenter) home.add("轮播排除规则" to { carouselRules(current) })
+        home.add(toggle("首页汇总所有服务器续播", "aggregateResume"))
+        home.add("媒体库卡片大小 · ${prefs.getString("cardSize", "中")}" to {
+            choices("媒体库卡片大小", listOf("大", "中", "小").map { value ->
+                value to { prefs.edit().putString("cardSize", value).apply(); reload() }
+            })
+        })
         val playback = mutableListOf<Pair<String, () -> Unit>>()
         if (kernels.size > 1) {
             val selected = prefs.getString("kernel", AUTO)
@@ -1866,8 +3214,24 @@ class Browser(
                 reload()
             }
         }, toggle("自动连播", "next", true)))
-        val controls = PlayerSettings(prefs, ::choices, ::reload)
-        playback.add(controls.seekStep())
+        val controls = PlayerSettings(prefs, ::choices, ::reload, !activity.reducedMemory())
+        playback.add(toggle("进入详情页预加载（需开启起播预取）", "detailWarm"))
+        fun rangeLabel(n: Int) = if (n == 0) "关闭" else "$n MiB"
+        playback.add("多线程分段预取 · ${rangeLabel(prefs.getInt("rangeMiB", 0))}" to {
+            choices("单次预取量 · 仅支持 Range 的直连视频", ProfileBackup.numbers.getValue("rangeMiB")
+                .filter { !activity.reducedMemory() || it <= 8 }.map { n ->
+                    rangeLabel(n) to { prefs.edit().putInt("rangeMiB", n).apply(); reload() }
+                })
+        })
+        playback.add("版本选择 · ${prefs.getString("sourceOrder", "自动选择")}" to {
+            choices("版本选择", ProfileBackup.labels.getValue("sourceOrder").map { value ->
+                value to { prefs.edit().putString("sourceOrder", value).apply(); reload() }
+            })
+        })
+        playback.add(toggle("播放时继承其他服务器更新的进度", "inheritResume"))
+        playback.add(controls.completion())
+        playback.add(controls.resumeBack())
+        playback.add(controls.adaptiveFrameRate())
         val backup = mutableListOf<Pair<String, () -> Unit>>("偏好备份与同步" to ::syncPreferences)
         prefs.getString("coveHistory", null)?.let { records ->
             backup.add("原版观看记录" to { coveHistory(current, JSONArray(records)) })
@@ -1875,27 +3239,227 @@ class Browser(
         val calendar = "TMDB 播出日历" to {
             val settings = mutableListOf<Pair<String, () -> Unit>>()
             settings.add("设置读取访问令牌" to { configureTmdb { information("TMDB", "已保存") } })
-            if (prefs.contains("tmdbToken")) settings.add("清除访问令牌" to {
+            if (prefs.contains("tmdbToken")) settings.add((if (services.tmdbToken == null) "清除访问令牌" else "恢复内置访问令牌") to {
                 prefs.edit().remove("tmdbToken").remove("tmdbEncrypted").apply()
             })
             choices("日历数据来自 TMDB，未经 TMDB 认证或背书", settings)
         }
-        val groups = mutableListOf("通用" to listOf(toggle("记录搜索历史", "rememberSearch", true), calendar),
+        val groups = mutableListOf("通用" to listOf(toggle("记录搜索历史", "rememberSearch", true)),
             "服务器与账号" to account, "首页" to home, "播放" to playback)
-        groups.add("片头片尾" to listOf(toggle("自动跳过片头", "skipIntro"), toggle("自动跳过片尾", "skipCredits")))
+        groups.add("片头片尾" to (controls.skipPolicies() + ("社区片段 · ${prefs.getString("segmentSource", "关闭")}" to {
+            choices("仅补充缺失标记 · 提交作品标识、时长和季集号", listOf("关闭", "IntroDB", "TheIntroDB").map { provider ->
+                provider to { prefs.edit().putString("segmentSource", provider).apply(); reload() }
+            })
+        })))
+        backup.add("SIMKL · 播放同步" to { configureService(prefs, "SIMKL") })
+        groups.add("播放器界面" to listOf(toggle("简洁模式", "simpleHud"), toggle("显示影片 Logo", "hudLogo", true),
+            toggle("显示服务器信息", "hudServer", true), toggle("显示时间", "hudClock", true),
+            toggle("显示应用接收速度", "hudNetwork"), toggle("时间和网速跟随控制栏", "hudFollow", true),
+            toggle("显示弹幕热力图", "hudHeat", true), toggle("显示进度缩略图", "hudThumbnail", true),
+            toggle("播放信息 OSD", "hudOsd"), controls.timeout()))
+        groups.add("遥控器" to listOf(controls.seekStep(true, ::prompt, ::information),
+            controls.seekStep(false, ::prompt, ::information), controls.longPressSpeed(), toggle("返回键退出确认", "confirmExit", true)))
         groups.addAll(controls.groups())
-        groups.add("网络存储" to listOf("本地视频与网络目录" to ::localMedia, "下载管理" to { downloads() }))
-        groups.add("网络访问" to listOf(lanHttpOption(), "清除当前账号媒体缓存" to {
-            submit("正在清除媒体缓存…", { current.cache.clear() }) { information("媒体缓存", "已清除当前账号的媒体列表和详情缓存") }
+        if ("MPV" in kernels) groups.add("MPV 高级设置" to listOf(
+            "自定义参数 · ${prefs.getString("mpvOptions", "").orEmpty().ifEmpty { "默认" }}" to {
+                inputText("MPV · scale/cscale/dscale/deband/interpolation · 用分号分隔，留空重置") { raw ->
+                    val options = raw.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+                    if (options.any { !it.matches(Regex("(scale|cscale|dscale)=(bilinear|bicubic|lanczos|spline36|ewa_lanczos)|(deband|interpolation)=(yes|no)")) }) {
+                        information("MPV 参数无效", "例如 scale=lanczos;deband=yes。缩放支持 bilinear、bicubic、lanczos、spline36、ewa_lanczos，开关支持 yes/no。")
+                    } else {
+                        prefs.edit().putString("mpvOptions", options.joinToString(";")).apply()
+                        reload()
+                    }
+                }
+            }))
+        for ((scope, store) in listOf("当前账号" to prefs, "本地播放与 DLNA" to local.prefs)) {
+            val styles = PlayerSettings(store, ::choices, ::reload)
+            val connection = DanmakuSettings(store, services, ::choices, ::prompt, ::information, changed = ::reload)
+            val providers = listOf("ASSRT", "OpenSubtitles").map { service ->
+                "$service · 在线字幕" to { configureService(store, service) }
+            }
+            groups.add("字幕 · $scope" to (styles.subtitles(activity.filesDir) + providers))
+            groups.add("弹幕 · $scope" to (connection.options() + styles.danmakuStyle(activity.reducedMemory())))
+        }
+        val offlineNetwork = if (offline.unmeteredOnly()) "不计流量的网络" else "任何网络"
+        groups.add("网络存储" to listOf("本地视频与网络目录" to ::localMedia, "下载管理" to { downloads() },
+            "后台下载 · $offlineNetwork" to {
+                choices("后台自动续传使用的网络", listOf("仅不计流量的网络" to true, "允许任何网络" to false).map { (label, enabled) ->
+                    label to {
+                        submit("正在保存下载设置…", { offline.setUnmeteredOnly(enabled) },
+                            recover = { information("后台下载", it) }) { browse(current.query, replace = true) }
+                    }
+                })
+            }))
+        groups.add("网络访问" to listOf("网络诊断" to {
+            submit("正在检查服务器连接…", { TvDiagnostics.diagnose(current.server.account.address) }) { result ->
+                panel("服务器网络诊断", listOf("扫码导出脱敏日志" to ::phoneSetup, "关闭" to {}), description = result)
+            }
+        }, "扫码导出播放与崩溃日志" to ::phoneSetup, "应用内代理" to { proxySettings() }, lanHttpOption(), dlnaOption(), "清除当前账号媒体缓存" to {
+            confirmDanger("清除媒体缓存", "将清除当前账号的媒体列表、详情与元数据本地缓存，下次打开会重新从服务器拉取。", "清除缓存") {
+                submit("正在清除媒体缓存…", { current.cache.clear(); MetadataRepository.clear(activity, current.server.account.deviceId) }) {
+                    information("媒体缓存", "已清除当前账号的媒体列表、详情和元数据缓存")
+                }
+            }
+        }, "清除起播预取缓存" to {
+            confirmDanger("清除起播预取缓存", "将删除本机已预取的视频头部缓存文件。", "清除缓存") {
+                submit("正在清除起播预取缓存…", { PlaybackPrefetch.clear(activity) }) { cleared ->
+                    information("起播预取", if (cleared) "预取缓存已清除" else "请退出播放后重新清理")
+                }
+            }
         }))
+        groups.add("媒体资料" to listOf(calendar, toggle("自动补充多源元数据", "metadataAuto", services.tmdbToken != null), "多源元数据来源" to {
+            val sources = MetadataSource.entries
+            choices("多源元数据来源", sources.flatMap { source ->
+                listOf((if (source.enabled(prefs, services)) "✓ " else "") + source.label to {
+                    prefs.edit().putBoolean(source.enabledKey, !source.enabled(prefs, services)).apply()
+                    reload()
+                }) + if (source == MetadataSource.IMDB || source == MetadataSource.ROTTEN || source == MetadataSource.SEEKR) listOf(
+                    "配置 ${source.label} 地址" to { prompt("${source.label} JSON 地址", false) { value ->
+                        if (value.length !in 12..2048 || !value.startsWith("https://")) information(source.label, "只支持 HTTPS 地址")
+                        else prefs.edit().putString(source.endpointKey, value).apply()
+                    } }
+                ) else emptyList()
+            } + listOf("调整来源顺序" to {
+                val order = MetadataSource.order(prefs).toMutableList()
+                choices("来源顺序 · 选择置顶来源", order.map { source ->
+                    "${order.indexOf(source) + 1}. ${source.label}" to {
+                        order.remove(source)
+                        order.add(0, source)
+                        prefs.edit().putString("metadataSources", order.joinToString(",") { it.name }).apply()
+                        reload()
+                    }
+                })
+            }))
+        }))
+        if (android.os.Build.VERSION.SDK_INT >= 23) backup.add("Bangumi · 进度同步" to { bangumiAccount(current) })
         groups.add("备份与同步" to backup)
         if (!activity.reducedMemory()) groups.add("外观" to listOf(toggle("简化动效", "reduceEffects")))
         val info = activity.packageManager.getPackageInfo(activity.packageName, 0)
-        groups.add("关于" to listOf("CovePlayer TV · ${info.versionName}" to {
+        val includePreview = network.getBoolean("includePreviewUpdates", false)
+        val channel = if (includePreview) "尝鲜版" else "正式版"
+        groups.add("关于" to listOf("更新渠道 · $channel" to {
+            choices("更新渠道 · 切换不会自动安装或降级", listOf(false, true).map { preview ->
+                val label = if (preview) "尝鲜版 · 包含预发布版本，可能不稳定" else "正式版 · 仅接收正式发布"
+                (if (preview == includePreview) "✓  $label" else label) to {
+                    network.edit().putBoolean("includePreviewUpdates", preview).apply()
+                    reload()
+                }
+            })
+        }, "检查 GitHub 更新" to {
+            submit("正在检查更新（$channel）…", { TvUpdate.latest(activity, includePreview) }, recover = { information("检查更新", it) }) { update ->
+                if (update == null) information("检查更新", "$channel 暂无更高版本")
+                else panel("${update.tag} · ${if (update.preview) "尝鲜版" else "正式版"}", listOf(
+                    "取消" to {}, "下载并安装 · ${update.size / 1048576} MiB" to {
+                        submit("下载并校验安装包…", { update.download(activity) }, recover = { information("更新失败", it) }) { intent ->
+                            if (visible) installUpdate(intent, true)
+                        }
+                    }), description = update.asset)
+            }
+        }, "CovePlayer TV · ${info.versionName}" to {
             information("CovePlayer TV", "${info.versionName}    ·    Android ${android.os.Build.VERSION.RELEASE}\n" +
                 "播放内核  ${kernels.joinToString(" / ")}\n${if (reduceEffects) "简化动效" else "完整动效"}")
         }))
         return groups
+    }
+
+    fun searchAll(text: String) {
+        val term = text.trim()
+        if (term.isEmpty()) inputText("搜索全部服务器") { if (it.isNotBlank()) searchAll(it) }
+        else aggregate(Query("搜索 · $term", search = term))
+    }
+
+    private data class Hit(val account: String, val label: String, val video: Video, val server: Server)
+
+    internal fun aggregatePage(origin: Library, query: Query, offsets: Map<String, Int>? = null,
+                               seen: Set<String> = emptySet()): Pair<List<AggregateCard>, List<String>> {
+        val recent = query.resume || query.sort == "DatePlayed"
+        val pages = run {
+            val cards = accounts.cards().filter { offsets == null || it.id in offsets }
+            cards.map { card ->
+                val start = offsets?.get(card.id) ?: 0
+                val pending = browsing.submit<Pair<Server, com.coveplayer.core.Page>> {
+                    val server = if (card.id == origin.server.account.deviceId) origin.server else accounts.get(card.id).server()
+                    server to server.browse(query.copy(offset = start), limit = 30)
+                }
+                Triple(card, start, pending)
+            }.map { (card, start, pending) -> Triple(card, start, runCatching { pending.get() }) }
+        }
+        val errors = mutableListOf<String>()
+        val next = mutableMapOf<String, Int>()
+        val hits = pages.flatMap { (card, start, result) ->
+            val label = card.serverName.ifBlank { card.label } + " · " + card.user
+            val response = result.getOrNull()
+            val page = response?.second
+            if (page == null) {
+                errors.add("$label · " + sourceError(result.exceptionOrNull(), "读取失败"))
+                emptyList()
+            } else {
+                if (page.hasMore) next[card.id] = start + page.videos.size
+                page.videos.map { Hit(card.id, label, it, response.first) }
+            }
+        }
+        val ids = seen.toMutableSet()
+        val sorted = if (recent) hits.sortedByDescending { it.video.lastPlayed } else hits
+        // 任一服务器还有下一页时，只消费所有服务器都已覆盖的时间区间。
+        val boundary = if (recent) hits.filter { it.account in next }.groupBy { it.account }.values
+            .mapNotNull { page -> page.minOfOrNull { it.video.lastPlayed } }.maxOrNull() else null
+        val batch = if (boundary == null) sorted else {
+            // 偏移量按照各服原始顺序推进，不能把某服后面的条目算在已消费的前缀内。
+            hits.groupBy { it.account }.values.flatMap { page -> page.takeWhile { it.video.lastPlayed >= boundary } }
+                .sortedByDescending { it.video.lastPlayed }
+        }
+        if (batch.size < sorted.size) {
+            val consumed = batch.groupingBy { it.account }.eachCount()
+            hits.groupingBy { it.account }.eachCount().forEach { (account, count) ->
+                val used = consumed[account] ?: 0
+                if (used < count) next[account] = (offsets?.get(account) ?: 0) + used
+            }
+        }
+        val rows = batch.filter { hit ->
+            val v = hit.video
+            val provider = when {
+                v.tmdbId > 0 -> "tmdb-${v.tmdbId}"
+                v.imdbId.isNotBlank() -> v.imdbId
+                v.tvdbId > 0 -> "tvdb-${v.tvdbId}"
+                else -> null
+            }
+            !query.resume || provider == null || ids.add("${v.kind}:$provider:${v.seasonNumber}:${v.episodeNumber}")
+        }.map { hit ->
+            val video = hit.video
+            val progress = if (video.positionMs > 0) " · ${video.positionMs / 60000} 分钟" else ""
+            AggregateCard(hit.label + progress, hit.server, video) {
+                fun open(current: Library) {
+                    if (query.resume) episode(current, video.id, resumeAt = video.positionMs) else select(video)
+                }
+                if (hit.account == origin.server.account.deviceId) open(origin)
+                else submit("正在切换到 ${hit.label}…", {
+                    val target = openLibrary(activity, accounts.get(hit.account).server(), home(hit.account))
+                    accounts.select(target.server.account)
+                    target
+                }) { target -> switch(target); if (visible) open(target) }
+            }
+        }.toMutableList()
+        if (next.isNotEmpty()) rows.add(AggregateCard("加载下一批", null, null) { aggregate(query, next, ids) })
+        if (errors.isNotEmpty()) rows.add(AggregateCard("重新读取", null, null) { aggregate(query, offsets, seen) })
+        return rows to errors
+    }
+
+    fun aggregate(query: Query, offsets: Map<String, Int>? = null, seen: Set<String> = emptySet()) {
+        val origin = library ?: return
+        submit("正在读取全部服务器…", { aggregatePage(origin, query, offsets, seen) }) { (rows, errors) ->
+            if (library !== origin || !visible) return@submit
+            val title = "全部服务器 · ${query.title}"
+            if (rows.isEmpty()) information(title, "暂无媒体")
+            else {
+                val heading = (listOf(title) + errors).joinToString("　")
+                if (activity is AggregatePresenter) return@submit activity.presentAggregate(heading, rows, cardScale)
+                val grid = AggregateGrid(activity, heading, rows, cardScale)
+                menu = grid
+                grid.setOnDismissListener { if (menu === grid) menu = null }
+                grid.show()
+            }
+        }
     }
 
     fun actions(current: Library): List<Pair<String, () -> Unit>> {
@@ -1903,13 +3467,19 @@ class Browser(
         val item = current.item
         val options = mutableListOf<Pair<String, () -> Unit>>()
         if (q.settings) return settings(current).flatMap { it.second }
+        if (q.resume || q.favorites || q.search != null || q.sort == "DatePlayed") {
+            options.add("全部服务器" to { aggregate(q.copy(offset = 0)) })
+        }
         if (item != null) {
             if (!item.series) {
                 val seconds = item.positionMs / 1000
                 val label = if (seconds > 0) "续播 · %d:%02d".format(seconds / 60, seconds % 60) else "播放"
                 options.add(label to { play(current, item) })
                 if (item.sources.size > 1) options.add("选择版本" to {
-                    choices(item.title, item.sources.map { source -> source.name to { play(current, item, source.id) } })
+                    choices(item.title, item.sources.map { source ->
+                        val label = if (source.format.isNotBlank()) "${source.name} · ${source.format}" else source.name
+                        label to { play(current, item, source.id) }
+                    })
                 })
             }
             val series = if (item.series) item.id else item.seriesId
@@ -1933,6 +3503,12 @@ class Browser(
             options.add((if (item.favorite) "取消收藏" else "加入收藏") to { toggleFavorite(current, item) })
             if (!item.series) options.add((if (item.played) "标为未看" else "标为已看") to { togglePlayed(current, item) })
             options.addAll(detailExtras(current, item, null))
+            options.add("多源元数据" to {
+                submit("正在查询多源元数据…", { MetadataRepository(activity, current.server.account).query(item) },
+                    recover = { information("多源元数据", it) }) { result ->
+                    result?.let { information(item.title, it.text()) } ?: information("多源元数据", "没有可用结果")
+                }
+            })
             options.add("相似推荐" to { browse(Query("相似推荐 · ${item.title}", similar = series ?: item.id)) })
             if (item.credits.isNotEmpty()) options.add("演职人员" to {
                 choices("演职人员", item.credits.map { credit -> credit.toString() to {
@@ -1947,10 +3523,19 @@ class Browser(
             options.add("电影" to { browse(Query("电影", type = "Movie")) })
             options.add("剧集" to { browse(Query("剧集", type = "Series")) })
             options.add("继续观看" to { browse(Query("继续观看", resume = true)) })
+            options.add("全部服务器" to {
+                choices("全部服务器", listOf(
+                    "继续观看" to { aggregate(Query("继续观看", resume = true)) },
+                    "收藏" to { aggregate(Query("收藏", favorites = true)) },
+                    "观看记录" to { aggregate(Query("观看记录", type = "Movie,Episode", sort = "DatePlayed", filter = "IsPlayed")) },
+                    "搜索" to { searchAll("") }))
+            })
             options.add("观看记录" to {
                 browse(Query("观看记录", type = "Movie,Episode", sort = "DatePlayed", filter = "IsPlayed"))
             })
             options.add("最近添加" to { browse(Query()) })
+            if (castSender?.active == true) options.add("控制 Google Cast" to castSender::controls)
+            options.add("媒体库统计" to { libraryStatistics(current.server) })
             options.add("本地视频" to ::localMedia)
             options.add("播出日历" to { calendar() })
             options.add("播放队列" to { queueMenu(current) { id -> episode(current, id, queued = true) } })
@@ -1966,7 +3551,7 @@ class Browser(
             val filters = mapOf(null to "所有状态", "IsUnplayed" to "未看", "IsPlayed" to "看过", "IsResumable" to "观看中")
             options.add(types.getValue(q.type) to {
                 choices("分类", types.map { (key, label) -> label to {
-                    val title = if (q.folder == null && q.search == null && q.person == null && !q.favorites) label else q.title
+                    val title = if (!q.mediaWall && q.folder == null && q.search == null && q.person == null && !q.favorites) label else q.title
                     browse(q.copy(title = title, type = key, genre = null, year = null, offset = 0), replace = true)
                 } })
             })
@@ -2017,57 +3602,251 @@ class Browser(
         else -> Query(video.title, detail = video.id)
     })
 
-    private fun episode(current: Library, id: String, queued: Boolean = false) {
+    internal fun openPoster(current: Library, video: Video, resume: Boolean) {
+        if (resume && prefs.getBoolean("directResume", false)) playFeature(current, video) else select(video)
+    }
+
+    internal fun posterActions(current: Library, video: Video) = buildList<Pair<String, () -> Unit>> {
+        val playable = video.kind != "Playlist" && video.kind != "BoxSet"
+        if (playable) add((if (video.positionMs > 0) "继续播放" else "立即播放") to { playFeature(current, video) })
+        add((if (playable) "查看详情" else "打开") to { select(video) })
+        add((if (video.favorite) "取消收藏" else "加入收藏") to { toggleFavorite(current, video) })
+        if (playable && !video.series) {
+            add((if (video.played) "标为未看" else "标为已看") to { togglePlayed(current, video) })
+            addAll(detailExtras(current, video, null, fromPoster = true).filter {
+                it.first == "移出继续观看" || it.first == "加入播放队列" && video.id !in queue
+            })
+        }
+        if (video.overview.isNotBlank()) add("完整简介" to { information(video.title, video.overview) })
+    }
+
+    internal fun showPosterActions(current: Library, video: Video) = choices(video.title, posterActions(current, video))
+
+    internal fun playFeature(current: Library, video: Video) {
+        if (!video.series) return episode(current, video.id)
+        readMedia("正在读取剧集…", {
+            current.cache.Read().browse(Query(resume = true)).videos.firstOrNull { it.seriesId == video.id }
+                ?: current.server.episodeToPlay(video.id)
+        }) { target ->
+            if (target == null) select(video) else episode(current, target.id)
+        }
+    }
+
+    private fun episode(current: Library, id: String, queued: Boolean = false, resumeAt: Long? = null, version: String? = null) {
         readMedia("正在读取媒体…", { atStage("读取媒体详情") { current.cache.Read().details(id) } }) { next ->
             if (!visible) return@readMedia
-            if (current.item?.series == true || current.query.seriesId != null || current.query.home) history.add(current.place())
+            if (current.item == null || current.item.series || current.query.seriesId != null) history.add(current.place())
             show(Library(current.server, current.images, Query(next.title, detail = id),
                 com.coveplayer.core.Page(emptyList(), false), next, cache = current.cache))
-            play(library!!, next, queued = queued)
+            play(library!!, next, source = version, position = resumeAt ?: next.positionMs, queued = queued, resumeBack = resumeAt == null)
         }
     }
 
     private fun play(current: Library, item: Video, source: String? = null,
                      position: Long = item.positionMs, mode: Int = quality,
-                     audio: Int? = null, subtitle: Int? = null, queued: Boolean = false) {
+                     audio: Int? = null, subtitle: Int? = null, queued: Boolean = false,
+                     resumeBack: Boolean = true, discTitle: String? = null) {
         val server = current.server
+        detailWarm?.cancel(true)
+        val order = prefs.getString("sourceOrder", "自动选择").orEmpty()
+        if (order == "每次询问" && source == null && item.sources.size > 1) {
+            return panel("选择播放版本", item.sources.map { version ->
+                "${version.name} · ${version.format}" to {
+                    play(current, item, version.id, position, mode, audio, subtitle, queued, resumeBack, discTitle)
+                }
+            }, back = playbackHost::abortPending)
+        }
+        if (resumeBack && position == item.positionMs && prefs.getBoolean("inheritResume", false) && item.kind in listOf("Movie", "Episode")) {
+            return submit("正在比较各服务器续播时间…", {
+                val results = matchingSources(current, item)
+                val latest = results.flatMap { it.second.getOrNull().orEmpty() }.filter { it.lastPlayed.isNotBlank() }
+                    .maxByOrNull { it.lastPlayed }
+                val here = server.details(item.id)
+                val at = if (latest != null && latest.lastPlayed > here.lastPlayed) latest.positionMs else position
+                at to results.count { it.second.isFailure }
+            }, recover = { message ->
+                choices(message, listOf("使用当前服务器进度" to {
+                    play(current, item, source, resumePosition(position), mode, audio, subtitle, queued, false, discTitle)
+                }))
+            }) { (at, errors) ->
+                if (errors > 0) android.widget.Toast.makeText(activity, "$errors 个服务器无法读取进度", android.widget.Toast.LENGTH_SHORT).show()
+                if (visible && library?.server === server) play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle)
+            }
+        }
+        val discPrefs by lazy { profile(server.account.deviceId) }
+        fun discKey(version: String) = "disc-title-" + org.json.JSONArray(
+            listOf(PlaybackDatabase.scope(server.account), item.id, version))
+        data class Prepared(val stream: com.coveplayer.core.Stream, val title: BluRayTitle?,
+                            val fallback: Boolean = false, val titles: List<Pair<String, BluRayTitle>> = emptyList(),
+                            val selected: String? = null)
         val series = item.seriesId
+        val startPosition = if (resumeBack && position > 0L) resumePosition(position) else position
+        val dolbyPolicy = DolbyVisionPolicy(activity.window.decorView.display,
+            prefs.getString("dolbyVisionMode", "自动"))
         val transcode = mode != 0 || audio != null || (subtitle != null && subtitle >= 0)
         fun recover(message: String, at: Long, failedSource: String?) {
             val options = mutableListOf<Pair<String, () -> Unit>>()
-            options.add("重试" to { play(current, item, failedSource, at, mode, audio, subtitle, queued) })
-            if (!transcode) options.add("改用转码" to { play(current, item, failedSource, at, 1, queued = queued) })
-            else options.add("自动画质与默认轨道" to { play(current, item, failedSource, at, 0, queued = queued) })
-            for (version in item.sources) {
-                if (version.id != failedSource) options.add("切换版本 · ${version.name}" to {
-                    play(current, item, version.id, at, 0, queued = queued)
+            options.add("重试" to { play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false) })
+            if (!transcode) options.add("改用转码" to { play(current, item, failedSource, at, 1, queued = queued, resumeBack = false) })
+            else options.add("自动画质与默认轨道" to { play(current, item, failedSource, at, 0, queued = queued, resumeBack = false) })
+            if (kernels.size > 1) options.add("切换播放内核" to {
+                val currentKernel = prefs.getString("kernel", AUTO)
+                choices("切换播放内核", (listOf(AUTO) + kernels).map { name ->
+                    (if (name == currentKernel) "✓  $name" else name) to {
+                        prefs.edit().putString("kernel", name).apply()
+                        play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false)
+                    }
                 })
+            })
+            for (version in item.sources) {
+                if (version.id != failedSource) {
+                    val label = if (version.format.isNotBlank()) "${version.name} · ${version.format}" else version.name
+                    options.add("切换版本 · $label" to {
+                        play(current, item, version.id, at, 0, queued = queued, resumeBack = false)
+                    })
+                }
             }
             if (queued) options.add("播放队列" to { queueMenu(current) { id -> episode(current, id, true) } })
+            options.add("切换线路" to { routes(current) })
             options.add("切换账号" to ::chooseAccount)
             choices(message, options)
         }
 
-        fun offerNext(id: String?, title: String?) {
-            val cancel = { browse(current.query, replace = true) }
+        fun offerNext(id: String?, title: String?, autoCountdown: Boolean = true) {
+            val cancel = { playbackHost.abortPending(); browse(current.query, replace = true) }
             if (id == null || title == null) {
                 cancel()
                 return
             }
             val playNext = { episode(current, id, queued) }
-            panel(title, listOf("立即播放" to playNext, "取消连播" to cancel), countdown = playNext)
+            if (autoCountdown) {
+                panel(title, listOf("立即播放" to playNext, "取消连播" to cancel), countdown = playNext)
+            } else {
+                panel("下一集 · $title", listOf("立即播放" to playNext, "返回" to cancel))
+            }
             menu?.setOnCancelListener { cancel() }
         }
         submit("正在准备播放…", {
             atStage("获取播放地址") {
-                server.playback(item.copy(positionMs = position), transcode, audioCodecs(), baselineOnly(),
-                    source, audio, subtitle, listOf(6000000, 6000000, 3000000, 1000000)[mode], videoCodecs)
+                fun negotiate(forceTranscode: Boolean, version: String?) =
+                    server.playback(item.copy(positionMs = startPosition), forceTranscode, audioCodecs(), baselineOnly(),
+                        version, audio, subtitle, listOf(6000000, 6000000, 3000000, 1000000)[mode],
+                        videoCodecs, dolbyPolicy::preserve, dolbyPolicy::baseLayer, allowDiscImage = IsoNative.available, sourceOrder = order)
+                val stream = negotiate(transcode, source)
+                val uri = android.net.Uri.parse(stream.url)
+                val title = try {
+                    when {
+                        stream.discDirectory -> {
+                            val base = uri.buildUpon().encodedQuery(null).build().toString().trimEnd('/') + "/"
+                            val dav = WebDav(base, server.origin, stream.headers)
+                            val metadata = server.origin.httpRangeSource(stream.headers, followRedirects = false,
+                                callTimeoutSeconds = 5)
+                            val reader = RemoteBluRay(dav::listDisc, metadata)
+                            val media = server.origin.httpRangeSource(stream.headers, followRedirects = false)
+                            val preferred = discTitle ?: discPrefs.getString(discKey(stream.sourceId), null)
+                            val titles = reader.serverTitles(LocalMedia.Entry(uri, "BDMV", true, "server"), preferred, media)
+                            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                            val selected = if (preferred == null) titles.firstOrNull()
+                                else titles.firstOrNull { it.first == preferred }
+                            selected ?: throw ServerError("服务器蓝光目录中没有可读取的所选标题")
+                            return@atStage Prepared(stream, selected.second, titles = titles, selected = selected.first)
+                        }
+                        stream.discImage -> BluRayIso(activity.contentResolver, uri) {
+                            server.origin.remoteIsoReader(it, stream.headers)
+                        }.title()
+                        stream.discPlaylist -> ServerBluRay(uri, server.origin.mediaDataSource(stream.headers)).title()
+                        // 服务器直接暴露 M2TS 时，仍需适配 192/188 字节传输包。
+                        uri.lastPathSegment.orEmpty().endsWith(".m2ts", true) &&
+                            stream.method in setOf("DirectPlay", "DirectStream") -> BluRayTitle(
+                            listOf(BluRaySegment(uri)),
+                            dataSource = androidx.media3.datasource.DataSource.Factory {
+                                server.origin.mediaDataSource(stream.headers).createDataSource()
+                            }
+                        )
+                        else -> null
+                    }
+                } catch (error: Exception) {
+                    if (Thread.currentThread().isInterrupted || error is InterruptedException ||
+                        !(stream.discImage || stream.discPlaylist || stream.discDirectory)) throw error
+                    val fallback = negotiate(true, stream.sourceId)
+                    if (!fallback.hls) throw ServerError("蓝光读取失败，服务器未提供 HLS 转码")
+                    return@atStage Prepared(fallback, null, fallback = true)
+                }
+                Prepared(stream, title)
             }
-        }, recover = { recover(it, position, source) }) { stream ->
-            if (!visible) return@submit
+        }, recover = { recover(it, startPosition, source) }) { prepared ->
+            val (stream, bluRay, discFallback) = prepared
+            if (!visible || library?.server !== server) { playbackHost.abortPending(); return@submit }
+            if (discFallback) android.widget.Toast.makeText(activity, "蓝光读取失败，正在使用服务器转码",
+                android.widget.Toast.LENGTH_SHORT).show()
+            val playItem = bluRay?.let { title ->
+                item.copy(chapters = if (stream.discDirectory || title.chapters.isNotEmpty()) title.chapters else item.chapters,
+                    durationMs = (title.durationUs / 1000).takeIf { it > 0 } ?: item.durationMs)
+            } ?: item
             val version = item.sources.find { it.id == stream.sourceId }
-            player = activity.showPlayer(server, stream, item, prefs, ::choices, ::information,
-                ::pickSubtitle, ::prompt, stopped = { updated ->
+            val prepareNext: (() -> java.util.concurrent.Future<*>)? =
+                if (autoNext && !queued && series != null && !stream.hls &&
+                    prefs.getBoolean("prefetch", !activity.reducedMemory())) {
+                    val codecs = audioCodecs()
+                    val baseline = baselineOnly()
+                    fun(): java.util.concurrent.Future<*> {
+                        return PlaybackPrefetch.warmNext(activity.applicationContext, server, prefs.getInt("rangeMiB", 0)) {
+                            server.adjacentEpisode(series, item.id, true)?.let { next ->
+                                val position = resumePosition(next.positionMs)
+                                server.playback(next.copy(positionMs = position), false, codecs, baseline,
+                                    videoCodecs = videoCodecs, allowDolbyVision = dolbyPolicy::preserve,
+                                    dolbyVisionBaseLayer = dolbyPolicy::baseLayer, sourceOrder = order)
+                            }
+                        }
+                    }
+                } else null
+            val currentPage = series?.let { lazy { server.episodePage(it, item) } }
+            var playbackStarted = false
+            player = activity.showPlayer(server, stream, playItem, prefs, ::choices, ::information,
+                ::pickSubtitle, ::prompt, hasQueue = queue.isNotEmpty(), remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it },
+                neighbors = if (queued) queueNeighbors(queue.keys.toList(), item.id) else currentPage?.let { episodes ->
+                    { update ->
+                        browsing.submit {
+                            try {
+                                val (offset, page) = episodes.value
+                                val index = page.videos.indexOfFirst { it.id == item.id }
+                                activity.runOnUiThread {
+                                    update(offset + index > 0, page.hasMore || index < page.videos.lastIndex)
+                                }
+                            } catch (error: Exception) {
+                                if (!Thread.currentThread().isInterrupted) activity.runOnUiThread {
+                                    if (library === current && player?.isShowing == true) android.widget.Toast.makeText(activity,
+                                        "读取相邻剧集失败 · ${failureMessage(error)}", android.widget.Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                },
+                remoteEpisode = if (queued) ({ forward, replace ->
+                    val keys = queue.keys.toList()
+                    val index = keys.indexOf(item.id)
+                    val next = if (index < 0) null else keys.getOrNull(index + if (forward) 1 else -1)
+                    if (next == null) false else {
+                        replace { episode(current, next, true) }
+                        true
+                    }
+                }) else null,
+                holdForNext = autoNext && (series != null || queued),
+                prepareNext = prepareNext,
+                onStarted = {
+                    playbackStarted = true
+                    prepared.selected?.let { selected ->
+                        discPrefs.edit().putString(discKey(stream.sourceId), selected).apply()
+                    }
+                },
+                castAction = castSender?.let {
+                    { at -> player?.let { dialog -> cast(current, item, stream.sourceId, at,
+                        stream.audio, stream.subtitle, dialog) } }
+                },
+                remoteVersion = { selected, at -> play(current, item, selected, at, mode, queued = queued, resumeBack = false) },
+                remoteServerTrack = { type, index, at -> play(current, item, stream.sourceId, at, mode,
+                    if (type == androidx.media3.common.C.TRACK_TYPE_AUDIO) index else audio,
+                    if (type == androidx.media3.common.C.TRACK_TYPE_TEXT) index else subtitle, queued, resumeBack = false) }, stopped = { updated ->
                     current.cache.changed(updated)
                     activity.runOnUiThread {
                         val screen = library
@@ -2081,17 +3860,22 @@ class Browser(
                 menu?.dismiss()
                 if (visible) {
                     when {
+                        error != null && !transcode &&
+                            (!playbackStarted || stream.strm || stream.dolbyVision != null ||
+                                stream.discDirectory || stream.discPlaylist || stream.discImage) &&
+                            stream.method != "Transcode" ->
+                            play(current, item, stream.sourceId, at, 1, audio, subtitle, queued, resumeBack = false)
                         error != null -> recover(error, at, stream.sourceId)
-                        ended && autoNext && queued -> {
+                        ended && queued -> {
                             val index = queue.keys.indexOf(item.id)
                             val next = if (index >= 0) queue.entries.elementAtOrNull(index + 1) else null
-                            offerNext(next?.key, next?.value)
+                            offerNext(next?.key, next?.value, autoCountdown = autoNext)
                         }
-                        ended && autoNext && series != null -> {
+                        ended && series != null -> {
                             submit("正在查找下一集…", {
                                 server.adjacentEpisode(series, item.id, true)
                             }) { next ->
-                                if (visible) offerNext(next?.id, next?.title)
+                                if (visible) offerNext(next?.id, next?.title, autoCountdown = autoNext)
                             }
                         }
                         else -> if (current.item?.id == item.id) {
@@ -2102,32 +3886,56 @@ class Browser(
                         }
                     }
                 }
-            }) { panel, tracks, change ->
+            }, bluRay = bluRay, discTitles = prepared.titles.size > 1) { panel, tracks, change ->
                 fun restart(selected: String = stream.sourceId, sound: Int? = audio,
                             text: Int? = subtitle, level: Int = mode) {
-                    change { at -> play(current, item, selected, at, level, sound, text, queued) }
+                    change { at -> play(current, item, selected, at, level, sound, text, queued, resumeBack = false) }
                 }
                 when (panel) {
+                    "其他服务器片源" -> otherSources(current, item, change)
+                    "切换服务器线路" -> routes(current) { candidate ->
+                        change { at -> switchToRoute(current, candidate) { target -> episode(target, item.id, resumeAt = at) } }
+                    }
+                    "蓝光标题" -> choices("蓝光标题", prepared.titles.map { (id, title) ->
+                        val mark = if (id == prepared.selected) "✓  " else ""
+                        val angle = if (title.angleCount > 1) " · 角度 ${title.angle + 1}" else ""
+                        val duration = title.durationUs / 1_000_000
+                        val time = "%02d:%02d:%02d".format(duration / 3600, duration / 60 % 60, duration % 60)
+                        "$mark${id.substringBefore(':')}$angle · $time" to {
+                            if (id != prepared.selected) change { at ->
+                                val start = if (id.substringBefore(':') == prepared.selected?.substringBefore(':')) at else 0L
+                                play(current, item, stream.sourceId, start, mode, audio, subtitle, queued,
+                                    resumeBack = false, discTitle = id)
+                            }
+                        }
+                    })
+                    "浏览队列" -> strip(server, item.id, "播放队列", queue.map { (id, name) ->
+                        StripItem(id, name, "${server.account.address.trimEnd('/')}/Items/${android.net.Uri.encode(id)}/Images/Primary?maxHeight=360")
+                    }) { id -> change { episode(current, id, true) } }
                     "队列" -> queueMenu(current) { id -> change { episode(current, id, true) } }
                     "画质" -> pickQuality(mode) { restart(level = it) }
                     "版本" -> choices("媒体版本", item.sources.map { v ->
-                        (if (v.id == stream.sourceId) "✓  ${v.name}" else v.name) to { restart(v.id, null, null) }
+                        val name = if (v.format.isNotBlank()) "${v.name} · ${v.format}" else v.name
+                        (if (v.id == stream.sourceId) "✓  $name" else name) to { restart(v.id, null, null) }
                     })
                     "音轨" -> choices("音轨", tracks + listOf("服务器默认" to {
                         prefs.edit().remove("audio").apply()
                         restart(sound = null)
                     }) +
                         version?.audio.orEmpty().map { track -> "服务器 · ${track.label}" to { restart(sound = track.index) } })
-                    "字幕" -> choices("字幕", tracks + listOf("关闭服务器字幕" to {
-                        prefs.edit().remove("text").putBoolean("disabled", true).apply()
-                        restart(text = -1)
-                    },
-                        "服务器默认" to {
-                            prefs.edit().remove("text").remove("disabled").apply()
-                            restart(text = null)
-                        }) + version?.subtitles.orEmpty().map { track ->
-                        "服务器 · ${track.label}" to { restart(text = track.index) }
-                    })
+                    "字幕" -> {
+                        val externalIndexes = stream.externalSubtitles.map { it.index }.toSet()
+                        choices("字幕", tracks + listOf("关闭服务器字幕" to {
+                            prefs.edit().remove("text").putBoolean("disabled", true).apply()
+                            restart(text = -1)
+                        },
+                            "服务器默认" to {
+                                prefs.edit().remove("text").remove("disabled").apply()
+                                restart(text = null)
+                            }) + version?.subtitles.orEmpty().filterNot { it.index in externalIndexes }.map { track ->
+                            "服务器 · ${track.label}" to { restart(text = track.index) }
+                        })
+                    }
                     "上一集", "下一集" -> if (series != null) {
                         val playing = player
                         submit("正在查找$panel…", {
@@ -2142,29 +3950,25 @@ class Browser(
                         val playing = player
                         fun listEpisodes(start: Int? = null) {
                             submit("正在读取剧集…", {
-                                if (start == null) server.episodePage(series, item)
+                                if (start == null) requireNotNull(currentPage).value
                                 else start to server.browse(Query(seriesId = series, offset = start), limit = 50)
                             }) { (offset, page) ->
                                 if (player !== playing || playing?.isShowing != true) return@submit
-                                val options = page.videos.map { video ->
-                                    val label = if (video.id == item.id) "✓  ${video.title}" else video.title
-                                    label to { change { episode(current, video.id) } }
-                                }.toMutableList()
-                                if (page.total > 50) {
-                                    options.add(0, "选择区间" to {
+                                val cards = page.videos.map { video ->
+                                    val season = if (video.seasonNumber == 0) "特别篇" else "S${video.seasonNumber}"
+                                    StripItem(video.id, video.episodeTitle, video.poster.ifBlank { video.background.orEmpty() },
+                                        "${season} E${video.episodeNumber}" + if (video.played) "  ✓" else "",
+                                        if (video.durationMs > 0) video.positionMs.toFloat() / video.durationMs else 0f)
+                                }
+                                strip(server, item.id, "${item.seriesName}  ·  ${offset + 1}–${offset + cards.size} / ${page.total}", cards,
+                                    previous = if (offset > 0) ({ listEpisodes((offset - 50).coerceAtLeast(0)) }) else null,
+                                    next = if (page.hasMore) ({ listEpisodes(offset + cards.size) }) else null,
+                                    ranges = if (page.total > 50) ({
                                         val ranges = (0 until page.total step 50).map { startIndex ->
-                                            val end = minOf(startIndex + 50, page.total)
-                                            "${startIndex + 1} – $end" to { listEpisodes(startIndex) }
+                                            "${startIndex + 1} – ${minOf(startIndex + 50, page.total)}" to { listEpisodes(startIndex) }
                                         }
                                         panel("选择区间", ranges, focusIndex = offset / 50)
-                                    })
-                                }
-                                if (offset > 0) options.add("上一页" to { listEpisodes((offset - 50).coerceAtLeast(0)) })
-                                if (page.hasMore) options.add("下一页" to { listEpisodes(offset + page.videos.size) })
-                                val title = "选集 · ${offset + 1}–${offset + page.videos.size} / ${page.total}"
-                                val selected = page.videos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                if (page.total > 50) panel(title, options, focusIndex = selected + 1)
-                                else choices(title, options)
+                                    }) else null) { id -> change { episode(current, id) } }
                             }
                         }
                         listEpisodes()

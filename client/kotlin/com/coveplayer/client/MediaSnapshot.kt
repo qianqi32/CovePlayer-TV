@@ -5,6 +5,7 @@ import com.coveplayer.core.Folder
 import com.coveplayer.core.Page
 import com.coveplayer.core.Person
 import com.coveplayer.core.Track
+import com.coveplayer.core.TrickplayTile
 import com.coveplayer.core.Version
 import com.coveplayer.core.Video
 import org.json.JSONArray
@@ -13,7 +14,9 @@ import org.json.JSONObject
 // 只保存客户端展示模型。原始响应可能带有临时播放地址、请求头或服务器文件路径。
 internal data class MediaSnapshot(val page: Page = Page(emptyList(), false), val folders: List<Folder> = emptyList()) {
     fun encode(): String = JSONObject().apply {
-        put("folders", JSONArray(folders.map { JSONObject().put("id", it.id).put("name", it.name) }))
+        put("folders", JSONArray(folders.map {
+            JSONObject().put("id", it.id).put("name", it.name).put("type", it.collectionType).put("image", it.image)
+        }))
         put("more", page.hasMore)
         put("total", page.total)
         put("videos", JSONArray(page.videos.map { it.snapshot() }))
@@ -23,7 +26,9 @@ internal data class MediaSnapshot(val page: Page = Page(emptyList(), false), val
         fun decode(value: String): MediaSnapshot {
             val data = JSONObject(value)
             val videos = data.list("videos") { it.video() }
-            val folders = data.list("folders") { Folder(it.getString("id"), it.getString("name")) }
+            val folders = data.list("folders") {
+                Folder(it.getString("id"), it.getString("name"), it.optString("type", ""), it.optional("image"))
+            }
             return MediaSnapshot(Page(videos, data.getBoolean("more"), data.getInt("total")), folders)
         }
     }
@@ -44,17 +49,25 @@ private fun Video.snapshot(): JSONObject {
         put("seriesName", seriesName).put("season", seasonNumber).put("episode", episodeNumber)
         put("download", canDownload).put("tvdb", tvdbId).put("tmdb", tmdbId)
         put("logo", logo).put("year", year).put("genres", genres).put("rating", communityRating?.takeIf { it.isFinite() })
-        put("premiere", premiereDate).put("kind", kind)
+        put("classification", officialRating).put("imdb", imdbId)
+        put("premiere", premiereDate).put("kind", kind).put("episodeCount", episodeCount)
         put("sources", JSONArray(sources.map {
             JSONObject().put("id", it.id).put("name", it.name).put("format", it.format)
                 .put("audio", tracks(it.audio)).put("subtitles", tracks(it.subtitles))
         }))
         put("credits", JSONArray(credits.map {
-            JSONObject().put("id", it.id).put("name", it.name).put("role", it.role).put("bio", it.bio).put("photo", it.photo)
+            JSONObject().put("id", it.id).put("name", it.name).put("role", it.role).put("bio", it.bio).put("photo", it.photo).put("tmdbId", it.tmdbId)
         }))
         put("chapters", JSONArray(chapters.map {
             JSONObject().put("name", it.name).put("start", it.startMs).put("marker", it.marker)
         }))
+        if (trickplay.isNotEmpty()) put("trickplay", JSONObject().apply {
+            trickplay.forEach { (source, tiles) ->
+                put(source, JSONArray(tiles.map {
+                    JSONArray(listOf(it.width, it.height, it.columns, it.rows, it.count, it.intervalMs))
+                }))
+            }
+        })
     }
 }
 
@@ -62,6 +75,7 @@ private fun JSONObject.optional(key: String) = if (isNull(key)) null else getStr
 
 private fun JSONObject.video(): Video {
     fun JSONObject.tracks(key: String) = list(key) { Track(it.getInt("index"), it.getString("label")) }
+    val previews = optJSONObject("trickplay")
     return Video(
         id = getString("id"), title = getString("title"), poster = getString("poster"), series = getBoolean("series"),
         favorite = getBoolean("favorite"), positionMs = getLong("position"), played = getBoolean("played"),
@@ -71,13 +85,22 @@ private fun JSONObject.video(): Video {
         canDownload = getBoolean("download"), tvdbId = getInt("tvdb"), tmdbId = getInt("tmdb"),
         logo = optional("logo"), year = getString("year"), genres = getString("genres"),
         communityRating = if (isNull("rating")) null else getDouble("rating"),
-        premiereDate = getString("premiere"), kind = getString("kind"),
+        officialRating = optString("classification"), imdbId = optString("imdb"),
+        premiereDate = getString("premiere"), kind = getString("kind"), episodeCount = optInt("episodeCount", 0),
         sources = list("sources") {
             Version(it.getString("id"), it.getString("name"), it.tracks("audio"), it.tracks("subtitles"), it.getString("format"))
         },
         credits = list("credits") {
-            Person(it.getString("id"), it.getString("name"), it.getString("role"), it.getString("bio"), it.optional("photo"))
+            Person(it.getString("id"), it.getString("name"), it.getString("role"), it.getString("bio"),
+                it.optional("photo"), it.optInt("tmdbId"))
         },
-        chapters = list("chapters") { Chapter(it.getString("name"), it.getLong("start"), it.getString("marker")) }
+        chapters = list("chapters") { Chapter(it.getString("name"), it.getLong("start"), it.getString("marker")) },
+        trickplay = previews?.keys()?.asSequence()?.associateWith { source ->
+            val entries = previews.getJSONArray(source)
+            List(entries.length()) {
+                val tile = entries.getJSONArray(it)
+                TrickplayTile(tile.getInt(0), tile.getInt(1), tile.getInt(2), tile.getInt(3), tile.getInt(4), tile.getInt(5))
+            }.filter { it.valid }
+        }.orEmpty()
     )
 }

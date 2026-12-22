@@ -28,20 +28,25 @@ private data class SnapshotKey(val owner: String, val scope: String, val group: 
 private data class Entry(val data: MediaSnapshot, val saved: Long, val bytes: Int)
 
 private class SnapshotDatabase(context: Context) : SQLiteOpenHelper(context,
-    File(context.cacheDir, "media-v1.db").absolutePath, null, 1) {
+    File(context.cacheDir, "media-v1.db").absolutePath, null, 2) {
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""CREATE TABLE snapshots(owner TEXT, scope TEXT, category TEXT, resource TEXT,
             saved INTEGER, bytes INTEGER, media TEXT, payload TEXT, PRIMARY KEY(owner,scope,category,resource))""")
+        createIndexes(db)
     }
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        db.execSQL("DROP TABLE snapshots")
-        onCreate(db)
+        if (oldVersion < 2) createIndexes(db)
+    }
+    private fun createIndexes(db: SQLiteDatabase) {
+        db.execSQL("CREATE INDEX IF NOT EXISTS snapshots_owner_category ON snapshots(owner,category)")
+        db.execSQL("CREATE INDEX IF NOT EXISTS snapshots_saved ON snapshots(saved)")
     }
 }
 
-internal class MediaCache(context: Context, private val server: Server) {
+internal class MediaCache(private val context: Context, private val server: Server) {
     private val owner = server.account.deviceId
-    private val scope = with(server.account) { JSONArray(listOf(address, serverId, userId, jellyfin)).toString() }
+    private val scope = PlaybackDatabase.scope(server.account)
+    private val playback = PlaybackDatabase.get(context)
     private val lowMemory = context.reducedMemory()
     private val diskLimit = (if (lowMemory) 8 else 32) * 1024 * 1024
     private val memory = object : LruCache<SnapshotKey, Entry>(if (lowMemory) 1024 * 1024 else 4 * 1024 * 1024) {
@@ -157,10 +162,10 @@ internal class MediaCache(context: Context, private val server: Server) {
         val cached = read(key)
         if (cached != null) {
             val age = System.currentTimeMillis() - cached.saved
-            if (age in 0 until ttl) return cached.data
+            if (age in 0 until ttl) return localProgress(key, cached.data, cached.saved)
             if (request.allowStale && age in 0..MAX_AGE) {
                 request.stale = true
-                return cached.data
+                return localProgress(key, cached.data, cached.saved)
             }
         }
         if (deferMiss && request.allowStale) {
@@ -171,7 +176,7 @@ internal class MediaCache(context: Context, private val server: Server) {
         val task = synchronized(this) {
             if (closed) throw java.util.concurrent.CancellationException()
             val latest = memory.get(key)
-            if (latest != null && System.currentTimeMillis() - latest.saved in 0 until ttl) return latest.data
+            if (latest != null && System.currentTimeMillis() - latest.saved in 0 until ttl) return localProgress(key, latest.data, latest.saved)
             pending.getOrPut(key) {
                 val version = revision
                 FutureTask { fetch().also { save(key, it, version) } }
@@ -179,7 +184,7 @@ internal class MediaCache(context: Context, private val server: Server) {
         }
         task.run()
         try {
-            return task.get()
+            return localProgress(key, task.get(), System.currentTimeMillis())
         } catch (error: ExecutionException) {
             throw error.cause ?: error
         } finally {
@@ -187,19 +192,55 @@ internal class MediaCache(context: Context, private val server: Server) {
         }
     }
 
+    private fun isResume(key: SnapshotKey): Boolean = key.group == "progress" &&
+        runCatching { JSONArray(key.resource).optBoolean(6) }.getOrDefault(false)
+
+    private fun localProgress(key: SnapshotKey, data: MediaSnapshot, saved: Long): MediaSnapshot {
+        if (data.page.videos.isEmpty()) return data
+        val records = try { playback.progress(server.account, data.page.videos.map { it.id }) }
+        catch (error: SQLiteException) {
+            Log.w("MediaCache", "本机进度暂不可读：${error.javaClass.simpleName}")
+            return data
+        }
+        val now = System.currentTimeMillis()
+        val page = data.page
+        val resume = isResume(key)
+        val videos = page.videos.mapNotNull { video ->
+            val record = records[video.id]?.takeIf { it.updated > saved || !it.reported && now - it.updated in 0..MAX_AGE }
+                ?: return@mapNotNull video
+            if (resume && record.position == 0L) null else video.copy(positionMs = record.position, played = record.played)
+        }
+        return data.copy(page = page.copy(videos = videos, total = (page.total - page.videos.size + videos.size).coerceAtLeast(0)))
+    }
+
     inner class Read(val allowStale: Boolean = false) {
         var stale = false
 
         fun folders(series: String? = null): List<Folder> {
             val key = SnapshotKey(owner, scope, "folders", JSONArray(listOf(series)).toString())
-            return load(key, if (series == null) DAY else 30 * MINUTE, this) {
+            val cached = load(key, if (series == null) DAY else 30 * MINUTE, this) {
                 MediaSnapshot(folders = server.folders(series))
             }.folders
+            if (series == null && cached.isNotEmpty() && cached.all { it.image == null }) {
+                stale = true
+                if (!allowStale) {
+                    val fresh = server.folders(null)
+                    save(key, MediaSnapshot(folders = fresh), revision)
+                    return fresh
+                }
+            }
+            return cached
         }
 
-        fun details(id: String): Video = load(SnapshotKey(owner, scope, "detail", id), DAY, this) {
-            MediaSnapshot(Page(listOf(server.details(id)), false))
-        }.page.videos.single()
+        fun details(id: String): Video {
+            var fetched = false
+            val item = load(SnapshotKey(owner, scope, "detail", id), DAY, this) {
+                val details = server.details(id)
+                fetched = true
+                MediaSnapshot(Page(listOf(details), false))
+            }.page.videos.single()
+            return MetadataRepository(context, server.account).enrich(item, cachedOnly = stale || !fetched && allowStale)
+        }
 
         fun browse(query: Query, limit: Int = 30, deferMiss: Boolean = false): Page {
             val (group, ttl) = when {
@@ -224,12 +265,14 @@ internal class MediaCache(context: Context, private val server: Server) {
         revision++
         pending.clear()
         val category = if (favorite) "favorites" else "progress"
-        for ((key, entry) in memory.snapshot()) {
+        fun update(key: SnapshotKey, entry: Entry): Entry? {
             val page = entry.data.page
             val membershipChanged = key.group == category || key.group == "filtered"
-            if (!membershipChanged && page.videos.none { it.id == item.id }) continue
-            val remove = key.group == category && if (favorite) !item.favorite else item.positionMs == 0L
-            val updated = page.videos.mapNotNull { video ->
+            val contains = page.videos.any { it.id == item.id }
+            if (!membershipChanged && !contains) return null
+            val resume = isResume(key)
+            val remove = if (favorite) key.group == category && !item.favorite else resume && item.positionMs == 0L
+            var updated = page.videos.mapNotNull { video ->
                 when {
                     video.id != item.id -> video
                     remove -> null
@@ -237,13 +280,48 @@ internal class MediaCache(context: Context, private val server: Server) {
                     else -> video.copy(played = item.played, positionMs = item.positionMs)
                 }
             }
-            val total = (page.total - (page.videos.size - updated.size)).coerceAtLeast(0)
+            var total = (page.total - (page.videos.size - updated.size)).coerceAtLeast(0)
+            // 首屏继续观看应包含新开始的影片，即使服务器暂时离线。
+            if (!favorite && resume && !contains && item.positionMs > 0 && !item.series) {
+                val query = runCatching { JSONArray(key.resource) }.getOrNull()
+                if (query != null && query.optInt(3) == 0 && query.isNull(0) && query.isNull(2) && query.isNull(4) && query.isNull(5)) {
+                    val limit = query.optInt(query.length() - 1, 30).coerceAtLeast(1)
+                    updated = (listOf(item) + updated).take(limit)
+                    total++
+                }
+            }
             val saved = if (membershipChanged || !favorite && key.group == "detail") System.currentTimeMillis() - DAY else entry.saved
-            memory.put(key, entry.copy(data = MediaSnapshot(Page(updated, page.hasMore, total)), saved = saved))
+            val data = entry.data.copy(page = Page(updated, page.hasMore || total > updated.size, total))
+            return Entry(data, minOf(saved, entry.saved), data.encode().toByteArray().size)
         }
+        for ((key, entry) in memory.snapshot()) update(key, entry)?.let { memory.put(key, it) }
         val pattern = JSONObject.quote(item.id).replace("!", "!!").replace("%", "!%").replace("_", "!_")
-        disk { it.delete("snapshots", "owner=? AND (category IN (?, 'filtered') OR media LIKE ? ESCAPE '!')",
-            arrayOf(owner, category, "%$pattern%")) }
+        disk { db ->
+            // 保留可离线读取的快照，只修改受影响的行，并让成员变化的列表尽快重新校验。
+            val affectedRows = mutableListOf<Long>()
+            db.rawQuery("SELECT rowid FROM snapshots WHERE owner=? AND scope=? AND (category IN (?, 'filtered') OR media LIKE ? ESCAPE '!')",
+                arrayOf(owner, scope, category, "%$pattern%")).use { rows ->
+                while (rows.moveToNext()) affectedRows.add(rows.getLong(0))
+            }
+            db.beginTransaction()
+            try {
+                for (id in affectedRows) {
+                    val entry = db.rawQuery("SELECT category,resource,payload,saved,bytes FROM snapshots WHERE rowid=?", arrayOf(id.toString())).use { row ->
+                        if (!row.moveToFirst()) return@use null
+                        val key = SnapshotKey(owner, scope, row.getString(0), row.getString(1))
+                        val old = try { Entry(MediaSnapshot.decode(row.getString(2)), row.getLong(3), row.getInt(4)) }
+                        catch (_: JSONException) { return@use null }
+                        update(key, old)?.takeIf { it.bytes <= MAX_ENTRY }
+                    } ?: continue
+                    val values = ContentValues().apply {
+                        put("saved", entry.saved); put("bytes", entry.bytes); put("payload", entry.data.encode())
+                        put("media", JSONArray(entry.data.page.videos.map { it.id }).toString())
+                    }
+                    db.update("snapshots", values, "rowid=?", arrayOf(id.toString()))
+                }
+                db.setTransactionSuccessful()
+            } finally { db.endTransaction() }
+        }
     }
 
     @Synchronized fun clear() {

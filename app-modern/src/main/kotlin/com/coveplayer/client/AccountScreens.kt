@@ -1,151 +1,181 @@
 package com.coveplayer.client
 
-import androidx.compose.foundation.background
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
-import androidx.compose.ui.text.font.FontWeight
-import com.coveplayer.tv.R
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.focus.focusProperties
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.input.key.*
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.tv.material3.*
+import androidx.tv.material3.Text
 import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary
 
-private val muted = Color(0xFFB6C6D7)
-
 @Composable
-internal fun Login(browser: Browser) {
-    var port by remember { mutableStateOf("") }
+internal fun Login(browser: Browser, adding: Boolean, status: String) {
+    val form = browser.serverForm
+    var scan by remember { mutableStateOf(form.scan) }
     var server by remember { mutableStateOf("") }
     var name by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var alias by remember { mutableStateOf("") }
+    var edited by remember(status) { mutableStateOf(false) }
     val first = remember { FocusRequester() }
+    val user = remember { FocusRequester() }
     val submit = remember { FocusRequester() }
-    Row(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0xFF193347), ink))),
-        horizontalArrangement = Arrangement.SpaceEvenly,
-        verticalAlignment = Alignment.CenterVertically) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Image(painterResource(R.drawable.ic_launcher), null, Modifier.size(70.dp))
-            Text("CovePlayer TV", color = Color.White, fontSize = 32.sp)
-            Text("Emby  /  Jellyfin", color = accent, fontSize = 18.sp)
-            if (!remember { FfmpegLibrary.isAvailable() }) Text("音频扩展加载失败", color = Color.Yellow)
+    val keyboard = LocalSoftwareKeyboardController.current
+    fun editForm() {
+        browser.cancelLoading()
+        edited = true
+    }
+    LaunchedEffect(form) {
+        first.requestFocus()
+        form.bind({ scan = it }) { address, account ->
+            editForm()
+            server = address
+            password = account?.password.orEmpty()
+            alias = account?.alias.orEmpty()
+            name = account?.name.orEmpty()
+            keyboard?.hide()
+            (if (account == null) user else submit).requestFocus()
         }
-        Column(Modifier.width(410.dp).verticalScroll(rememberScrollState()).background(Color(0x14FFFFFF),
-            RoundedCornerShape(24.dp)).padding(24.dp), Arrangement.spacedBy(12.dp)) {
-            Text("连接媒体服务器", fontSize = 22.sp, color = Color.White)
-            Field("服务器 · HTTPS 或局域网 HTTP", server, KeyboardType.Uri, Modifier.focusRequester(first)) { server = it }
-            Field("端口（可选）", port, KeyboardType.Number) { port = it }
-            Field("用户名", name, KeyboardType.Text) { name = it }
-            Field("密码", password, KeyboardType.Password, Modifier.focusProperties { down = submit }) { password = it }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Action("登录", Modifier.focusRequester(submit).weight(1f), selected = true) {
-                    browser.login(server, name, password, port)
+    }
+    DisposableEffect(form) {
+        onDispose { form.unbind() }
+    }
+    val card = Modifier.clip(TvShapes.Xl).background(TvColors.SurfaceGlass)
+        .border(0.75.dp, TvColors.OutlineSubtle, TvShapes.Xl).padding(22.dp)
+    Column(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(TvColors.BackgroundRaised, TvColors.Background)))
+        .padding(horizontal = 46.dp, vertical = 24.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        Row(Modifier.fillMaxWidth().height(40.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("添加服务器", Modifier.weight(1f), color = TvColors.Text, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+            if (!remember { FfmpegLibrary.isAvailable() }) TvMetaChip("音频扩展加载失败")
+            if (adding) TvButton("取消") { browser.back() }
+            else TvButton("已保存账号") { browser.chooseAccount() }
+        }
+        Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
+            Column(Modifier.width(340.dp).fillMaxHeight().then(card), horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.SpaceBetween) {
+                Text("用手机扫码添加", color = TvColors.Text, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("请将手机与电视连接到同一可信局域网", fontSize = 12.sp, color = TvColors.TextSecondary)
+                Box(Modifier.size(if (scan.multiple && !adding) 152.dp else 176.dp).clip(TvShapes.Md).background(TvColors.SurfaceRaised), contentAlignment = Alignment.Center) {
+                    val code = scan.code
+                    if (code != null) Image(code.asImageBitmap(), "扫码填写服务器", Modifier.fillMaxSize())
+                    else TvButton("刷新二维码") { form.refresh() }
                 }
-                Action("扫码配置", Modifier.weight(1f)) { browser.phoneSetup() }
+                if (scan.origin.isNotEmpty()) Text(scan.origin, fontSize = 14.sp, color = TvColors.Text)
+                Text(scan.message, color = TvColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
+                if (scan.multiple) TvButton("切换网卡") { form.refresh(next = true) }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("局域网发现") { browser.findServers() }
+                    TvButton("恢复备份") { browser.restoreServers() }
+                }
+                if (!adding) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvButton("本地与网络", variant = TvButtonVariant.Ghost) { browser.localMedia() }
+                    TvButton("TMDB 发现", variant = TvButtonVariant.Ghost) { browser.tmdbDiscovery() }
+                }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Action("已保存账号", Modifier.weight(1f)) { browser.chooseAccount() }
-                Action("本地与网络", Modifier.weight(1f)) { browser.localMedia() }
+            Column(Modifier.weight(1f).fillMaxHeight().then(card), verticalArrangement = Arrangement.SpaceBetween) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("服务器地址", Modifier.weight(1f), color = TvColors.TextSecondary, fontSize = 13.sp)
+                    TvBadge(form.protocol(server))
+                }
+                Field("192.168.1.10:8096 或完整 URL", server, KeyboardType.Uri, Modifier.focusRequester(first)) { server = it; editForm() }
+                Text("用户名", color = TvColors.TextSecondary, fontSize = 13.sp)
+                Field("请输入用户名", name, KeyboardType.Text, Modifier.focusRequester(user)) { name = it; editForm() }
+                Text("密码", color = TvColors.TextSecondary, fontSize = 13.sp)
+                Field("无密码可留空", password, KeyboardType.Password) { password = it; editForm() }
+                Text("名称（可选）", color = TvColors.TextSecondary, fontSize = 13.sp)
+                Field("默认使用服务器名称", alias, KeyboardType.Text, Modifier.focusProperties { down = submit }) { alias = it.take(80); editForm() }
+                Text(if (edited) "" else status, Modifier.fillMaxWidth().height(34.dp), maxLines = 2, fontSize = 12.sp,
+                    color = if (status.startsWith("✓") || status.startsWith("正在")) TvColors.Text else TvColors.Danger)
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    TvButton("连接并登录", Modifier.focusRequester(submit).weight(1f), variant = TvButtonVariant.Primary) {
+                        edited = false
+                        browser.login(server, name, password, alias)
+                    }
+                    TvButton("测试连接") { edited = false; browser.probe(server) }
+                }
             }
         }
     }
-    LaunchedEffect(Unit) { first.requestFocus() }
 }
 
 @Composable
-private fun Field(hint: String, value: String, type: KeyboardType, modifier: Modifier = Modifier,
-                  update: (String) -> Unit) {
+private fun Field(
+    hint: String,
+    value: String,
+    type: KeyboardType,
+    modifier: Modifier = Modifier,
+    update: (String) -> Unit
+) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(14.dp)
+    val shape = TvShapes.Md
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
-    BasicTextField(value, update, modifier.fillMaxWidth().onFocusChanged { focused = it.isFocused }
-        .onPreviewKeyEvent { event ->
-            if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-            when (event.key) {
-                Key.DirectionDown -> focus.moveFocus(FocusDirection.Down)
-                Key.DirectionUp -> focus.moveFocus(FocusDirection.Up)
-                Key.DirectionCenter, Key.Enter -> {
-                    keyboard?.show()
-                    true
-                }
-                else -> false
-            }
-        }
-        .background(Color(0xFF222C39), shape).border(2.dp, if (focused) Color.White else Color.Transparent, shape)
-        .padding(14.dp), singleLine = true, cursorBrush = SolidColor(accent),
-        keyboardOptions = KeyboardOptions(keyboardType = type, showKeyboardOnFocus = false),
-        textStyle = TextStyle(Color.White, 17.sp),
-        visualTransformation = if (type == KeyboardType.Password) PasswordVisualTransformation() else VisualTransformation.None,
-        decorationBox = { input ->
-            if (value.isEmpty()) Text(hint, color = Color.LightGray)
-            input()
-        })
-}
-
-@Composable
-internal fun Settings(library: Library, browser: Browser) {
-    val groups = remember(library) { browser.settings(library) }
-    val first = remember { FocusRequester() }
-    val start = remember { library.actionIndex.coerceIn(0, groups.sumOf { it.second.size } - 1) }
-    Row(Modifier.fillMaxSize().background(Brush.horizontalGradient(listOf(Color(0x661E475C), Color.Transparent)))
-        .padding(horizontal = 52.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(0.42f).padding(end = 30.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Image(painterResource(R.drawable.ic_launcher), null, Modifier.size(68.dp))
-            Text("CovePlayer TV", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Color.White)
-            val account = library.server.account
-            Text(account.displayName, fontSize = 19.sp, color = accent, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(account.name, color = muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Column(Modifier.weight(0.58f).verticalScroll(rememberScrollState()).padding(bottom = 36.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            var index = 0
-            for ((title, rows) in groups) {
-                Text(title, Modifier.padding(start = 14.dp, top = 14.dp, bottom = 4.dp), color = muted,
-                    fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                for ((label, action) in rows) {
-                    val position = index++
-                    var focused by remember { mutableStateOf(false) }
-                    val color = if (focused) ink else Color.White
-                    Row(Modifier.fillMaxWidth().then(if (position == start) Modifier.focusRequester(first) else Modifier)
-                        .onFocusChanged {
-                            focused = it.isFocused
-                            if (focused) library.actionIndex = position
-                        }.background(if (focused) Color.White else Color(0x14FFFFFF), RoundedCornerShape(12.dp))
-                        .clickable(onClick = action).padding(horizontal = 17.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically) {
-                        Text(label.substringBefore(" · "), Modifier.weight(1f), color = color, fontSize = 16.sp)
-                        Text(label.substringAfter(" · ", "›"), color = if (focused) ink else muted, fontSize = 15.sp)
+    BasicTextField(
+        value,
+        update,
+        modifier
+            .fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Final)
+                        if (event.changes.any { it.changedToUpIgnoreConsumed() }) {
+                            keyboard?.show()
+                        }
                     }
                 }
             }
+            .onPreviewKeyEvent { event ->
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (event.key) {
+                    Key.DirectionDown -> focus.moveFocus(FocusDirection.Down)
+                    Key.DirectionUp -> focus.moveFocus(FocusDirection.Up)
+                    Key.DirectionCenter, Key.Enter -> {
+                        keyboard?.show()
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .clip(shape)
+            .background(if (focused) TvColors.SurfaceRaised else TvColors.Surface)
+            .border(if (focused) 1.5.dp else 0.75.dp, if (focused) TvColors.OutlineFocused else TvColors.Outline, shape)
+            .padding(horizontal = 14.dp, vertical = 9.dp),
+        singleLine = true,
+        cursorBrush = SolidColor(TvColors.Primary),
+        keyboardOptions = KeyboardOptions(keyboardType = type, showKeyboardOnFocus = false),
+        textStyle = TextStyle(TvColors.Text, 16.sp),
+        visualTransformation = if (type == KeyboardType.Password) PasswordVisualTransformation() else VisualTransformation.None,
+        decorationBox = { input ->
+            if (value.isEmpty()) Text(hint, color = TvColors.TextMuted, fontSize = 14.sp)
+            input()
         }
-    }
-    LaunchedEffect(Unit) { first.requestFocus() }
+    )
 }

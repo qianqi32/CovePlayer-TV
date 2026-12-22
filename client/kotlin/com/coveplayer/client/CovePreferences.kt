@@ -66,7 +66,37 @@ internal object CovePreferences {
         return document
     }
 
-    class ServerEntry(val id: String, val user: String, val name: String, val jellyfin: Boolean, val address: String)
+    @TargetApi(26)
+    fun exportSessions(accounts: Accounts, password: String): ByteArray {
+        val servers = JSONArray()
+        for (card in accounts.cards().filterNot { accounts.hidden(it.id) }) {
+            val account = accounts.get(card.id)
+            servers.put(JSONObject().put("id", card.id).put("userId", account.userId).put("userName", account.name)
+                .put("url", account.address).put("deviceId", card.id).put("token", account.token)
+                .put("kind", if (account.jellyfin) "jellyfin" else "emby").put("serverName", account.serverName))
+        }
+        if (servers.length() == 0) throw ServerError("没有可导出的账号")
+        val document = JSONObject().put("schemaVersion", 7).put("includesLoginSessions", true).put("servers", servers)
+        val random = java.security.SecureRandom()
+        val salt = ByteArray(16).also(random::nextBytes)
+        val nonce = ByteArray(12).also(random::nextBytes)
+        val spec = PBEKeySpec(password.toCharArray(), salt, iterations, 256)
+        val key = try { SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256").generateSecret(spec).encoded }
+            finally { spec.clearPassword() }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
+        cipher.updateAAD("$ENCRYPTED:1:pbkdf2-hmac-sha256:$iterations:aes-256-gcm".toByteArray())
+        val bytes = cipher.doFinal(document.toString().toByteArray())
+        fun encode(data: ByteArray) = Base64.encodeToString(data, Base64.NO_WRAP)
+        return JSONObject().put("format", ENCRYPTED).put("version", 1).put("iterations", iterations)
+            .put("kdf", "pbkdf2-hmac-sha256").put("cipher", "aes-256-gcm").put("nonce", encode(nonce))
+            .put("salt", encode(salt)).put("mac", encode(bytes.copyOfRange(bytes.size - 16, bytes.size)))
+            .put("ciphertext", encode(bytes.copyOf(bytes.size - 16))).toString().toByteArray().also {
+                if (it.size > 1024 * 1024) throw ServerError("账号文件超过 1 MiB")
+            }
+    }
+
+    class ServerEntry(val id: String, val user: String, val name: String, val jellyfin: Boolean, val address: String, val token: String)
 
     fun servers(document: JSONObject): List<ServerEntry> {
         if (document.opt("includesLoginSessions") != true) return emptyList()
@@ -85,7 +115,7 @@ internal object CovePreferences {
                 uri.query != null || uri.fragment != null) return@mapNotNull null
             if (!uri.scheme.equals("https", true) && !(uri.scheme.equals("http", true) &&
                     lanHttpEnabled && HttpsOrigin.isLanAddress(uri.host))) return@mapNotNull null
-            ServerEntry(id, user, name, kind == "jellyfin", address)
+            ServerEntry(id, user, name, kind == "jellyfin", address, entry.opt("token") as? String ?: "")
         }
     }
 

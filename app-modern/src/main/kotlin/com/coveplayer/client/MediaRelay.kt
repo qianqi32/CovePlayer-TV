@@ -17,7 +17,9 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
     val url = "http://127.0.0.1:${server.localPort}$path"
     private val clients = mutableSetOf<Socket>()
     private val workers = Executors.newFixedThreadPool(4)
-    private val range = Regex("bytes=(\\d+)-(\\d*)", RegexOption.IGNORE_CASE)
+    private val connections = SourceLease()
+    private val upstream = connections.wrap(source)
+    private val range = Regex("bytes\\s*=\\s*(\\d*)-(\\d*)", RegexOption.IGNORE_CASE)
 
     init {
         Thread({
@@ -51,47 +53,77 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
         val request = reader.readLine()?.split(' ') ?: return
         if (request.getOrNull(1) != path || request[0] !in listOf("GET", "HEAD")) return
-        var start = 0L
+        var start: Long? = null
         var end: Long? = null
         var partial = false
+        var suffix = false
         while (true) {
             val header = reader.readLine() ?: return
             if (header.isEmpty()) break
             if (header.startsWith("Range:", true)) {
                 val match = range.matchEntire(header.substringAfter(':').trim()) ?: return
-                start = match.groupValues[1].toLongOrNull() ?: return
-                end = match.groupValues[2].toLongOrNull()
-                if (end != null && end < start) return
+                val startText = match.groupValues[1]
+                val endText = match.groupValues[2]
+                if (startText.isEmpty() && endText.isEmpty()) return
+                start = startText.toLongOrNull()
+                end = endText.toLongOrNull()
+                if (startText.isNotEmpty() && start == null || endText.isNotEmpty() && end == null) return
+                suffix = start == null
+                if (start == null && (end == null || end <= 0)) return
                 partial = true
             }
         }
         val output = socket.getOutputStream()
-        val data = source.createDataSource()
+        var data = upstream.createDataSource()
         try {
-            val remaining = data.open(DataSpec.Builder().setUri(uri).setPosition(start).build())
-            val total = if (remaining >= 0) start + remaining else -1
-            if (remaining == 0L && partial) {
-                output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$total\r\n\r\n".toByteArray())
+            val total = data.open(DataSpec.Builder().setUri(uri).build())
+            val actualStart = when {
+                !partial -> 0L
+                start != null -> start
+                total > 0 -> (total - end!!).coerceAtLeast(0L)
+                else -> -1L
+            }
+            if (partial && (actualStart < 0 || total >= 0 && actualStart >= total ||
+                    !suffix && end != null && end < actualStart)) {
+                val size = if (total >= 0) total.toString() else "*"
+                output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nConnection: close\r\n\r\n".toByteArray())
                 return
             }
-            if (remaining < 0 && end == null && start == 0L) partial = false
-            val last = if (remaining >= 0) minOf(end ?: Long.MAX_VALUE, total - 1) else end
-            val length = last?.let { it - start + 1 } ?: -1L
+            val head = request[0] == "HEAD"
+            val remaining = if (actualStart != 0L && !head) {
+                data.close()
+                data = upstream.createDataSource()
+                data.open(DataSpec.Builder().setUri(uri).setPosition(actualStart).build())
+            } else if (total >= 0) total - actualStart else total
+            val knownTotal = if (remaining >= 0) actualStart + remaining else total
+            val last = when {
+                suffix -> knownTotal - 1
+                end != null && knownTotal >= 0 -> minOf(end, knownTotal - 1)
+                end != null -> end
+                knownTotal >= 0 -> knownTotal - 1
+                else -> null
+            }
+            if (partial && (last == null || last < actualStart)) {
+                val size = if (knownTotal >= 0) knownTotal.toString() else "*"
+                output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nConnection: close\r\n\r\n".toByteArray())
+                return
+            }
+            val length = last?.let { it - actualStart + 1 } ?: -1L
             val headers = buildString {
                 append(if (partial) "HTTP/1.1 206 Partial Content\r\n" else "HTTP/1.1 200 OK\r\n")
-                if (total >= 0) append("Accept-Ranges: bytes\r\n")
+                if (knownTotal >= 0) append("Accept-Ranges: bytes\r\n")
                 if (length >= 0) append("Content-Length: $length\r\n")
-                if (partial && last != null) append("Content-Range: bytes $start-$last/${if (total < 0) "*" else total}\r\n")
-                append("Content-Type: application/octet-stream\r\nConnection: close\r\n\r\n")
+                if (partial && last != null) append("Content-Range: bytes $actualStart-$last/${if (knownTotal < 0) "*" else knownTotal}\r\n")
+                append("Content-Type: ${contentType(uri)}\r\nConnection: close\r\n\r\n")
             }
             output.write(headers.toByteArray())
-            if (request[0] == "HEAD") return
+            if (head) return
             val buffer = ByteArray(64 * 1024)
             var sent = 0L
             while (!server.isClosed && (length < 0 || sent < length)) {
                 val count = if (length < 0) buffer.size else minOf(buffer.size.toLong(), length - sent).toInt()
                 val bytes = data.read(buffer, 0, count)
-                if (bytes < 0) break
+                if (bytes <= 0) break
                 output.write(buffer, 0, bytes)
                 sent += bytes
             }
@@ -100,11 +132,24 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         }
     }
 
+    private fun contentType(value: String): String = when (value.substringBefore('?').substringAfterLast('.').lowercase()) {
+        "mp4", "m4v" -> "video/mp4"
+        "mkv", "mka" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mp3" -> "audio/mpeg"
+        "flac" -> "audio/flac"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ts", "m2ts" -> "video/mp2t"
+        else -> "application/octet-stream"
+    }
+
     override fun close() {
         synchronized(clients) {
-            server.close()
-            clients.forEach { it.close() }
+            runCatching { server.close() }
+            clients.forEach { runCatching { it.close() } }
             workers.shutdownNow()
         }
+        connections.close()
     }
 }

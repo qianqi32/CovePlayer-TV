@@ -1,0 +1,4 @@
+CovePlayer TV uses VideoLAN libudfread 1.2.0 as a shared library.
+License: GNU LGPL 2.1 or later (see LIBUDFREAD-LICENSE.txt).
+Release source: https://download.videolan.org/pub/videolan/libudfread/libudfread-1.2.0.tar.xz
+The unmodified C library sources and Android build instructions are in app-modern/src/main/cpp.

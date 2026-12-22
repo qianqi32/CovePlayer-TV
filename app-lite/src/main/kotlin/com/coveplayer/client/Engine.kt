@@ -10,7 +10,12 @@ import androidx.media3.datasource.SameOriginHttpDataSource
 import com.coveplayer.core.HttpsOrigin
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.text.ssa.SsaDecoder
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import androidx.media3.extractor.ts.TsExtractor
+
+internal val nodeEngine: NodeEngine? = null
 
 @Suppress("DEPRECATION")
 fun needsBaselineAvc(): Boolean {
@@ -26,6 +31,12 @@ fun needsBaselineAvc(): Boolean {
     return true
 }
 
+internal const val supportsSoftwareAudio = false
+internal fun prefetchDiscardTrack() = androidx.media3.extractor.DummyTrackOutput()
+internal fun bluRayTsExtractor(clock: androidx.media3.common.util.TimestampAdjuster, languages: Map<Int, String>) =
+    TsExtractor(TsExtractor.MODE_SINGLE_PMT, clock, BluRayPayloadReaders(languages),
+        1500 * TsExtractor.TS_PACKET_SIZE)
+
 internal val kernels = listOf(EXO)
 
 internal fun createKernel(context: Context, name: String, stream: com.coveplayer.core.Stream,
@@ -37,7 +48,13 @@ internal fun createKernel(context: Context, name: String, stream: com.coveplayer
 
 internal fun Context.reducedMemory() = true
 
-fun mediaSources(data: DataSource.Factory) = DefaultMediaSourceFactory(data)
+internal fun mediaSources(data: DataSource.Factory, layer: com.coveplayer.core.DolbyVisionBaseLayer? = null) =
+    DefaultMediaSourceFactory(data, baseLayerExtractors(
+        DefaultExtractorsFactory()
+            .setTsExtractorFlags(DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS)
+            .setTsExtractorTimestampSearchBytes(1500 * TsExtractor.TS_PACKET_SIZE),
+        layer
+    ))
 
 // Media3 1.1 的字幕解码器异步输出，读取完成后立即释放缓冲区和解码线程。
 internal fun Context.parseAss(bytes: ByteArray): AssTrack {
@@ -81,7 +98,38 @@ internal fun Context.parseAss(bytes: ByteArray): AssTrack {
 
 fun audioCodecs() = "aac,mp3"
 // Lite 仅使用系统提供的编解码器，统一由 MediaCodecSelector 排序。
-fun renderers(context: Context, @Suppress("UNUSED_PARAMETER") softwareAudio: Boolean) = DefaultRenderersFactory(context)
+internal fun renderers(context: Context, @Suppress("UNUSED_PARAMETER") softwareAudio: Boolean,
+                       pcmOnly: () -> Boolean, outputChanged: (ExoAudioOutput?) -> Unit) =
+    object : DefaultRenderersFactory(context) {
+        override fun buildAudioSink(context: Context, enableFloatOutput: Boolean,
+                                    enableAudioTrackPlaybackParams: Boolean, enableOffload: Boolean) =
+            super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams, false)?.let { sink ->
+                object : FilteredAudioSink(sink, pcmOnly) {
+                    private var tunnel = false
+                    override fun enableTunnelingV21() {
+                        super.enableTunnelingV21()
+                        tunnel = true
+                    }
+                    override fun disableTunneling() {
+                        super.disableTunneling()
+                        tunnel = false
+                    }
+                    override fun configure(format: androidx.media3.common.Format, bufferSize: Int, channels: IntArray?) {
+                        super.configure(format, bufferSize, channels)
+                        outputChanged(ExoAudioOutput(format.sampleMimeType != androidx.media3.common.MimeTypes.AUDIO_RAW, tunnel))
+                    }
+                    override fun reset() {
+                        super.reset()
+                        outputChanged(null)
+                    }
+                }
+            }
+    }
+
+internal fun observeExoAudioOutput(
+    @Suppress("UNUSED_PARAMETER") player: androidx.media3.exoplayer.ExoPlayer,
+    @Suppress("UNUSED_PARAMETER") outputChanged: (ExoAudioOutput?) -> Unit
+) = Unit
 fun HttpsOrigin.mediaDataSource(headers: Map<String, String>) = DataSource.Factory {
     SameOriginHttpDataSource(this, http.sslSocketFactory(), headers)
 }

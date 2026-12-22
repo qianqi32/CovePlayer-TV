@@ -5,6 +5,7 @@ import java.net.URI
 class HttpsOrigin(address: String, private val allowLanHttp: () -> Boolean = { false }) {
     private val origin = URI(address)
     val cleartext = origin.scheme.equals("http", true)
+    val endpoint: URI get() = URI(origin.scheme, null, origin.host, origin.port, null, null, null)
 
     init {
         require(origin.host != null && origin.userInfo == null && origin.query == null && origin.fragment == null)
@@ -15,6 +16,54 @@ class HttpsOrigin(address: String, private val allowLanHttp: () -> Boolean = { f
     }
 
     companion object {
+        fun normalizeServerAddress(raw: String, port: String = "", preferredScheme: String? = null,
+                                   allowLanHttp: Boolean = false): String {
+            val cleaned = raw.trim().trimEnd('/')
+            if (cleaned.isEmpty()) throw ServerError("请输入服务器地址，例如 emby.example.com")
+            val portNumber = if (port.isBlank()) null else {
+                val number = port.trim().toIntOrNull()
+                if (number == null || number !in 1..65535) throw ServerError("端口范围为 1–65535")
+                number
+            }
+            val withScheme = if ("://" in cleaned) {
+                val scheme = cleaned.substringBefore("://").lowercase()
+                if (scheme != "http" && scheme != "https") {
+                    throw ServerError("仅支持 HTTP 或 HTTPS 地址，例如 emby.example.com")
+                }
+                scheme + "://" + cleaned.substringAfter("://")
+            } else {
+                val beforePath = cleaned.substringBefore('/').substringBefore('?').substringBefore('#')
+                val hostPart = when {
+                    '@' in beforePath -> beforePath.substringAfterLast('@')
+                    beforePath.startsWith('[') -> {
+                        val end = beforePath.indexOf(']')
+                        if (end > 0) beforePath.substring(0, end + 1) else beforePath
+                    }
+                    else -> beforePath.substringBefore(':')
+                }
+                val preferred = preferredScheme?.lowercase()?.takeIf { it == "http" || it == "https" }
+                val scheme = preferred ?: if (allowLanHttp && isLanAddress(hostPart)) "http" else "https"
+                "$scheme://$cleaned"
+            }
+            val uri = try {
+                URI(withScheme)
+            } catch (_: java.net.URISyntaxException) {
+                throw ServerError("服务器地址格式无效，例如 emby.example.com")
+            }
+            val host = uri.host
+            if (host.isNullOrBlank()) throw ServerError("服务器地址格式无效，例如 emby.example.com")
+            if (uri.userInfo != null) throw ServerError("请单独填写用户名和密码")
+            if (uri.query != null || uri.fragment != null) {
+                throw ServerError("服务器地址不要包含查询参数或 # 片段")
+            }
+            val scheme = uri.scheme.lowercase()
+            val formattedHost = if (':' in host && !host.startsWith("[")) "[$host]" else host
+            val finalPort = portNumber ?: uri.port.takeIf { it != -1 }
+            val portSuffix = if (finalPort != null) ":$finalPort" else ""
+            val path = uri.rawPath.orEmpty().trimEnd('/')
+            return "$scheme://$formattedHost$portSuffix$path"
+        }
+
         // 只接受明确的内网 IP，避免域名解析结果在检查后发生变化。
         fun isLanAddress(host: String): Boolean {
             val ip = host.removeSurrounding("[", "]")

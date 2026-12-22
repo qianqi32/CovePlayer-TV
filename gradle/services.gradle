@@ -1,0 +1,62 @@
+import groovy.json.JsonOutput
+import groovy.json.JsonSlurper
+
+// 只打包 TV 使用的字段。公开构建不能把本机密钥或其他服务的配置带入 APK。
+abstract class CoveServiceAssets extends DefaultTask {
+    @InputFile @Optional @PathSensitive(PathSensitivity.NONE)
+    abstract RegularFileProperty getConfigFile()
+    @Input abstract Property<Boolean> getPrivateBuild()
+    @Input abstract Property<String> getPublicTraktId()
+    @OutputDirectory abstract DirectoryProperty getOutputDir()
+
+    @TaskAction void generate() {
+        def config = [:]
+        if (configFile.present) {
+            try {
+                config = new JsonSlurper().parse(configFile.get().asFile, 'UTF-8') as Map
+            } catch (Exception ignored) {
+                throw new GradleException('无法读取原版 config/cove_config.json，请检查 JSON 格式')
+            }
+        }
+        def value = { section, key ->
+            def group = config[section]
+            def field = group instanceof Map ? group[key] : null
+            field instanceof String ? field.trim() : ''
+        }
+        def services = [traktId: value('trakt', 'clientId')]
+        if (privateBuild.get()) {
+            if (!configFile.present) throw new GradleException('私人构建需要原版 config/cove_config.json')
+            services.traktSecret = value('trakt', 'clientSecret')
+            services.tmdbToken = value('tmdb', 'readAccessToken')
+            services.dandanId = value('dandanPlay', 'appId')
+            services.dandanSecret = value('dandanPlay', 'appSecret')
+            if (!services.traktId || !services.traktSecret || !services.tmdbToken || !services.dandanId || !services.dandanSecret) {
+                throw new GradleException('私人构建缺少 TMDB、弹弹Play 或 Trakt 应用配置')
+            }
+            services.dandanUrl = value('dandanPlay', 'baseUrl') ?: 'https://api.dandanplay.net'
+            try {
+                def uri = new URI(services.dandanUrl)
+                if (uri.scheme != 'https' || !uri.host || uri.userInfo || uri.query || uri.fragment) throw new IllegalArgumentException()
+            } catch (Exception ignored) {
+                throw new GradleException('dandanPlay.baseUrl 需要 HTTPS 根地址')
+            }
+        } else if (!services.traktId) {
+            services.traktId = publicTraktId.get().trim()
+        }
+        def output = outputDir.file('cove-services.json').get().asFile
+        output.parentFile.mkdirs()
+        output.setText(JsonOutput.toJson(services), 'UTF-8')
+    }
+}
+
+def source = rootProject.file(findProperty('coveSource') ?: '../CovePlayer')
+def config = new File(source, 'config/cove_config.json')
+def includeSecrets = providers.gradleProperty('covePrivateConfig').orNull == 'true'
+androidComponents.onVariants(androidComponents.selector().all()) { variant ->
+    def generate = tasks.register("generate${variant.name.capitalize()}CoveServices", CoveServiceAssets) {
+        if (config.isFile()) configFile.set(config)
+        privateBuild.set(includeSecrets)
+        publicTraktId.set(providers.environmentVariable('COVE_TRAKT_CLIENT_ID').orElse(''))
+    }
+    variant.sources.assets.addGeneratedSourceDirectory(generate, { it.outputDir })
+}

@@ -23,7 +23,7 @@ import java.io.IOException
 @Suppress("DEPRECATION")
 internal val videoCodecs by lazy {
     val names = mapOf("video/avc" to "h264", "video/hevc" to "hevc",
-        "video/x-vnd.on2.vp9" to "vp9", "video/av01" to "av1")
+        "video/dolby-vision" to "dolby-vision", "video/x-vnd.on2.vp9" to "vp9", "video/av01" to "av1")
     val codecs = mutableSetOf<String>()
     for (index in 0 until MediaCodecList.getCodecCount()) {
         val codec = MediaCodecList.getCodecInfoAt(index)
@@ -31,6 +31,69 @@ internal val videoCodecs by lazy {
         codec.supportedTypes.mapNotNullTo(codecs) { names[it.lowercase()] }
     }
     codecs.toSet()
+}
+
+internal data class RemotePlaybackState(val title: String, val position: Long, val duration: Long,
+                                       val state: String, val seekable: Boolean)
+
+internal class RemotePlayback(val state: () -> RemotePlaybackState, val play: () -> Unit,
+                              val pause: () -> Unit, val seek: (Long) -> Unit, val stop: () -> Unit,
+                              val choices: (String) -> List<Pair<String, () -> Unit>> = { emptyList() },
+                              val episode: (Boolean) -> Boolean = { false },
+                              val subtitle: (String, ByteArray) -> Unit = { _, _ -> },
+                              val refreshSubtitleStyle: () -> Unit = {}) {
+    val id = java.util.UUID.randomUUID().toString()
+}
+
+internal class PlaybackHost(
+    private val onAbort: () -> Unit = {},
+    private val onDetach: (Dialog) -> Unit = {}
+) {
+    var external: MediaRelay? = null
+    fun closeExternal() {
+        external?.close()
+        external = null
+    }
+    var pending: Dialog? = null
+        private set
+    var until = 0L
+    var endOfEpisode = false
+    fun take(activity: Activity): Dialog {
+        val previous = pending
+        pending = null
+        previous?.setOnCancelListener(null)
+        previous?.setOnKeyListener(null)
+        return previous?.takeIf { it.isShowing } ?: Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+    }
+    fun hold(dialog: Dialog) {
+        pending = dialog
+        dialog.setOnDismissListener(null)
+        dialog.setCancelable(true)
+        dialog.setOnCancelListener { if (pending === dialog) cancel() }
+        dialog.setOnKeyListener { _, key, event ->
+            if (key != android.view.KeyEvent.KEYCODE_BACK) false else {
+                if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled && pending === dialog) cancel()
+                true
+            }
+        }
+        val cover = FrameLayout(dialog.context).apply { setBackgroundColor(android.graphics.Color.BLACK) }
+        val size = TvDesign.virtualDp(dialog.context, 40)
+        cover.addView(TvLoadingSpinner(dialog.context), FrameLayout.LayoutParams(size, size, android.view.Gravity.CENTER))
+        dialog.addContentView(cover, android.view.ViewGroup.LayoutParams(-1, -1))
+    }
+    fun releaseWindow(dialog: Dialog) { onDetach(dialog) }
+    fun cancel() {
+        val held = pending
+        pending = null
+        if (held != null) {
+            onDetach(held)
+            held.dismiss()
+            onAbort()
+        }
+        until = 0L
+        endOfEpisode = false
+    }
+    fun abortPending() { if (pending != null) cancel() }
 }
 
 internal fun Activity.showPlayer(
@@ -42,41 +105,191 @@ internal fun Activity.showPlayer(
     prompt: (String, Boolean, (String) -> Unit) -> Unit,
     onClose: (Boolean, String?, Long) -> Unit,
     stopped: ((Video) -> Unit)? = null,
+    hasQueue: Boolean = false,
+    neighbors: (((Boolean, Boolean) -> Unit) -> java.util.concurrent.Future<*>?)? = null,
     smb: SmbMedia? = null,
     settings: android.content.SharedPreferences = prefs,
+    registerXml: ((((List<Pair<String, () -> java.io.InputStream>>) -> Unit)) -> Unit)? = null,
+    sidecarSubtitles: () -> List<Pair<String, () -> java.io.InputStream>> = { emptyList() },
+    remoteOrigin: com.coveplayer.core.HttpsOrigin? = null,
+    remoteControl: (RemotePlayback?) -> Unit = {},
+    host: PlaybackHost = PlaybackHost(),
+    holdForNext: Boolean = false,
+    ownsDialog: (Dialog) -> Boolean = { true },
+    remoteVersion: ((String, Long) -> Unit)? = null,
+    remoteServerTrack: ((Int, Int, Long) -> Unit)? = null,
+    remoteEpisode: ((Boolean, ((Long) -> Unit) -> Unit) -> Boolean)? = null,
+    castAction: ((Long) -> Unit)? = null,
+    bluRay: BluRayTitle? = null,
+    changeAngle: ((Int, Long) -> Unit)? = null,
+    discTitles: Boolean = false,
+    onStarted: (() -> Unit)? = null,
+    prepareNext: (() -> java.util.concurrent.Future<*>)? = null,
     panel: (String, List<Pair<String, () -> Unit>>, ((Long) -> Unit) -> Unit) -> Unit
 ): Dialog {
-    val origin = server?.origin ?: if (stream.method == "WebDAV") com.coveplayer.core.HttpsOrigin(stream.url) else null
-    val upstream = if (smb != null) androidx.media3.datasource.DataSource.Factory { smb.Source() }
-        else origin?.mediaDataSource(stream.headers) ?: androidx.media3.datasource.DefaultDataSource.Factory(this)
-    val data = ResolvingDataSource.Factory(upstream) { spec ->
+    val origin = server?.origin ?: remoteOrigin ?: if (stream.method == "WebDAV" && bluRay?.dataSource == null) {
+        com.coveplayer.core.HttpsOrigin(stream.url)
+    } else null
+    val baseUpstream = bluRay?.dataSource ?: when {
+        smb != null -> androidx.media3.datasource.DataSource.Factory { smb.Source() }
+        stream.method == "WebDAV" -> requireNotNull(origin).httpRangeSource(stream.headers)
+        origin != null -> origin.mediaDataSource(stream.headers)
+        else -> androidx.media3.datasource.DefaultDataSource.Factory(this)
+    }
+    // SMB/WebDAV 的随机读取属于当前播放会话，退出时统一释放底层响应，避免跳播后旧请求继续占用线路。
+    val sourceLease = if (smb != null || stream.method in setOf("SMB", "WebDAV")) SourceLease() else null
+    val upstream = sourceLease?.wrap(baseUpstream,
+        readAheadBytes = if (stream.method == "WebDAV" && bluRay == null) 256 * 1024 else 0) ?: baseUpstream
+    val prefetchEnabled = settings.getBoolean("prefetch", !reducedMemory())
+    val prefetch = if (bluRay == null) PlaybackPrefetch.open(this, upstream, server, stream, prefetchEnabled, settings.getInt("rangeMiB", 0)) else null
+    val cachedUpstream = prefetch?.data ?: upstream
+    // 外挂音轨由服务器在 PlaybackInfo 中返回，合并播放时也必须通过同一鉴权数据源。
+    // 将这些精确地址加入允许集合，避免 CDN 或独立音轨域名被媒体请求保护误拦截。
+    val localUris = (bluRay?.segments?.map { it.uri.toString() } ?: listOf(stream.url))
+        .toMutableSet().apply { addAll(stream.externalAudios.map { it.url }) }
+    val data = ResolvingDataSource.Factory(cachedUpstream) { spec ->
         // 不把令牌放在 DataSpec 中，避免 Media3 在跳转时复用原请求头。
-        if (server == null && spec.uri.toString() != stream.url) throw IOException("仅允许读取所选文件")
-        if (server != null && !server.origin.allowsResource(spec.uri.toString())) {
+        if (server == null && remoteOrigin == null && spec.uri.toString() !in localUris) throw IOException("仅允许读取所选文件")
+        if (remoteOrigin != null && !remoteOrigin.allowsResource(spec.uri.toString())) throw IOException("投屏媒体请求地址不受允许")
+        if (server != null && spec.uri.toString() !in localUris && !server.origin.allowsResource(spec.uri.toString())) {
             throw IOException("媒体请求须使用 HTTPS 或当前局域网服务器的 HTTP 地址")
         }
         spec
     }
-    val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
-    val player = KernelSession(dialog.context, stream, data, prefs, settings, "kernel-${video.id}")
+    val dialog = host.take(this)
+    dialog.setCancelable(true)
+    val player = KernelSession(dialog.context, stream, data, prefs, settings, "kernel-${video.id}", dialog.window, bluRay)
+    val mediaSession = if (android.os.Build.VERSION.SDK_INT >= 21) {
+        android.media.session.MediaSession(dialog.context, "CovePlayer").apply {
+            setCallback(object : android.media.session.MediaSession.Callback() {
+                override fun onPlay() = player.play()
+                override fun onPause() = player.pause()
+                override fun onSeekTo(pos: Long) = player.seekTo(pos)
+                override fun onFastForward() = player.seekTo(player.currentPosition + player.seekStep(true))
+                override fun onRewind() = player.seekTo(player.currentPosition - player.seekStep(false))
+            })
+            setFlags(android.media.session.MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                android.media.session.MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
+            setMetadata(android.media.MediaMetadata.Builder()
+                .putString(android.media.MediaMetadata.METADATA_KEY_TITLE, video.title)
+                .putString(android.media.MediaMetadata.METADATA_KEY_ALBUM, video.seriesName)
+                .build())
+            isActive = true
+        }
+    } else null
+    fun updateMediaSession() {
+        val session = mediaSession ?: return
+        val state = when {
+            player.playbackState == Player.STATE_ENDED -> android.media.session.PlaybackState.STATE_STOPPED
+            player.isPlaying -> android.media.session.PlaybackState.STATE_PLAYING
+            player.playbackState == Player.STATE_BUFFERING -> android.media.session.PlaybackState.STATE_BUFFERING
+            else -> android.media.session.PlaybackState.STATE_PAUSED
+        }
+        session.setPlaybackState(android.media.session.PlaybackState.Builder()
+            .setActions(android.media.session.PlaybackState.ACTION_PLAY or
+                android.media.session.PlaybackState.ACTION_PAUSE or
+                android.media.session.PlaybackState.ACTION_SEEK_TO or
+                android.media.session.PlaybackState.ACTION_FAST_FORWARD or
+                android.media.session.PlaybackState.ACTION_REWIND)
+            .setState(state, player.currentPosition, player.speed)
+            .build())
+    }
     val view = player.surface
     val handler = Handler(Looper.getMainLooper())
     var started = false
+    var nextPrefetch: java.util.concurrent.Future<*>? = null
+    var failure: String? = null
+    var locallyCompleted = false
+    var ended = false
     var released = false
     var warned = false
+    var storageWarned = false
     val app = applicationContext
+    val threshold = settings.getString("completion", null)?.removeSuffix("%")?.toIntOrNull()
+    var naturalMs = 0L
+    var previousPosition = -1L
+    var previousTime = 0L
+    fun sampleProgress() {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val position = player.currentPosition
+        val delta = position - previousPosition
+        if (previousPosition >= 0 && delta in 0..((now - previousTime) * player.speed + 1500).toLong()) {
+            naturalMs += delta
+        } else naturalMs = 0L
+        previousPosition = position
+        previousTime = now
+    }
+    val simklWork by lazy { video.seriesId?.let { server?.details(it) } ?: video }
+    var simklAction = ""
     fun report(event: Event) {
         val position = player.currentPosition
+        val duration = video.durationMs.takeIf { stream.strm && it > 0 }
+            ?: player.duration.takeIf { it > 0 } ?: video.durationMs
+        val nearEnd = duration > 0 && position >= duration - 2000L
+        val stoppedCleanly = event == Event.STOP && failure == null && duration > 0L
+        val reached = threshold != null && position * 100 >= duration * threshold &&
+            naturalMs >= minOf(10_000L, duration / 10) && player.isCurrentMediaItemSeekable
+        // 本地阈值只决定本机续播。服务端与 Trakt 仍接收真实位置，连播只由自然结束触发。
+        val naturalEnd = ended && stoppedCleanly && naturalMs > 0
+        val completed = naturalEnd || stoppedCleanly && if (threshold == null) nearEnd && naturalMs > 0 else reached
+        val syncCompleted = naturalEnd || completed && threshold == null
+        val stopAction = if (!stoppedCleanly || naturalMs == 0L) "pause" else "stop"
+        if (event == Event.STOP) locallyCompleted = completed
+        val reportedPosition = position
         if (server == null) {
-            val completed = player.playbackState == Player.STATE_ENDED
-            prefs.edit().putLong("position-${video.id}", if (completed) 0L else position).apply()
+            if (stream.method != "DLNA") prefs.edit().putLong("position-${video.id}", if (completed) 0L else reportedPosition).apply()
             return
         }
+        if (syncCompleted && video.seriesId != null && video.seasonNumber > 0 && video.episodeNumber > 0 && prefs.contains("bgmAccess")) {
+            val subject = prefs.getInt("bgmSeason-${video.seriesId}-${video.seasonNumber}", 0)
+            if (subject > 0) BangumiSync.queue.execute {
+                try {
+                    BangumiSync.mark(prefs, server.account.deviceId, subject, video.episodeNumber)
+                } catch (error: Exception) {
+                    handler.post { Toast.makeText(app, "Bangumi 同步失败 · ${failureMessage(error)}", Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
         val paused = !player.playWhenReady
-        val completed = player.playbackState == Player.STATE_ENDED
+        if (MediaServices.configured(prefs, "SIMKL") && duration > 0) {
+            val action = if (event == Event.STOP) stopAction else if (paused) "pause" else "start"
+            if (event == Event.STOP || action != simklAction) {
+                simklAction = action
+                MediaServices.sync.execute {
+                    try {
+                        val auth = MediaServices.credentials(prefs, "SIMKL")
+                        MediaServices.report(auth, simklWork, video, action, reportedPosition * 100.0 / duration)
+                    } catch (error: Exception) {
+                        handler.post { Toast.makeText(app, "SIMKL 同步失败 · ${failureMessage(error)}", Toast.LENGTH_LONG).show() }
+                    }
+                }
+            }
+        }
+        if (event == Event.STOP || paused && event == Event.PROGRESS) {
+            TvSystemSync.playback(app, server.account,
+                video.copy(positionMs = if (completed) 0 else reportedPosition, durationMs = duration))
+        }
         requests.execute {
+            val database = PlaybackDatabase.get(app)
+            fun storageFailure(error: Exception) {
+                if (storageWarned) return
+                storageWarned = true
+                handler.post { Toast.makeText(app, "本机进度保存失败 · ${failureMessage(error)}", Toast.LENGTH_LONG).show() }
+            }
+            val saved = try {
+                database.record(server.account, video, stream.sourceId, reportedPosition, duration, completed, paused)
+            } catch (error: Exception) { storageFailure(error); null }
             try {
-                server.report(stream, event, position, paused)
+                server.report(stream, event, reportedPosition, paused)
+                val trakt = TraktSync(app, prefs)
+                if (syncCompleted) trakt.completed(video)
+                else if (duration > 0) trakt.scrobble(video, reportedPosition, duration, when (event) {
+                    Event.START -> "start"
+                    Event.PROGRESS -> if (paused) "pause" else "start"
+                    Event.STOP -> stopAction
+                })
+                if (saved != null) try { database.reported(server.account, stream.itemId, saved) }
+                catch (error: Exception) { storageFailure(error) }
             } catch (e: Exception) {
                 if (!warned || event == Event.STOP) {
                     warned = true
@@ -86,7 +299,7 @@ internal fun Activity.showPlayer(
                 }
             } finally {
                 if (event == Event.STOP) stopped?.invoke(video.copy(
-                    positionMs = if (completed) 0 else position, played = completed || video.played))
+                    positionMs = if (completed) 0 else reportedPosition, played = completed || video.played))
             }
         }
     }
@@ -99,67 +312,237 @@ internal fun Activity.showPlayer(
     }
     val timeline = SubtitleTimeline(player, androidx.media3.ui.SubtitleView(dialog.context), choices,
         { title, accept -> prompt(title, false, accept) }, information)
-    val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline)
+    val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline, prefetch,
+        bluRay, changeAngle)
+    prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
     player.configure = options::applyPreferences
     if (server == null) options.segmentStatus = "本地标记"
     val segmentReader = if (server == null) null else Thread {
-        try {
-            val segments = server.mediaSegments(video.id)
-            handler.post {
-                if (released) return@post
-                options.segments = segments
-                options.segmentStatus = if (segments.isEmpty()) "服务器没有片段标记" else "服务器提供了 ${segments.size} 个片段"
-            }
-        } catch (error: Exception) {
-            handler.post {
-                if (released) return@post
-                options.segmentStatus = if (error is ServerError && error.routeFailure) "服务器未提供片段接口"
-                    else "读取标记失败 · ${failureMessage(error)}"
-            }
+        val remote = runCatching { server.mediaSegments(video.id) }
+        val segments = remote.getOrDefault(emptyList())
+        val status = mutableListOf(remote.exceptionOrNull()?.let { "服务器 · ${failureMessage(it)}" } ?: "服务器 ${segments.size} 个片段")
+        val serverStatus = status.first()
+        handler.post {
+            if (released) return@post
+            options.segments = segments
+            options.segmentStatus = serverStatus
+            prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
+        }
+        val provider = settings.getString("segmentSource", "关闭").orEmpty()
+        val extras = if (provider != "关闭" && segments.map { it.intro }.distinct().size < 2 && !Thread.currentThread().isInterrupted) {
+            runCatching { MediaServices.segments(server, video, provider) }.fold({ rows ->
+                status.add("$provider ${rows.size} 个片段")
+                rows.filter { extra -> segments.none { it.intro == extra.intro } }
+            }, { status.add("$provider · ${failureMessage(it)}"); emptyList() })
+        } else return@Thread
+        handler.post {
+            if (released) return@post
+            options.community = extras
+            prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
+            options.segmentStatus = status.joinToString(" / ")
         }
     }.apply { start() }
     val root = FrameLayout(dialog.context)
     root.addView(view)
     val danmaku = DanmakuView(dialog.context, player, video, prefs, choices, prompt, information)
+    registerXml?.invoke { if (!released) danmaku.localFiles(it) }
     root.addView(danmaku)
     root.addView(timeline.overlay)
+    lateinit var finishSession: () -> Unit
     var replacement: (() -> Unit)? = null
-    var failure: String? = null
-    var ended = false
-    fun openPanel(name: String) {
-        when (name) {
-            "更多" -> return options.show(danmaku::menu) { openPanel("队列") }
-            "弹幕" -> return danmaku.menu()
-            "倍速" -> return options.chooseSpeed()
-        }
-        val tracks = when (name) {
-            "音轨" -> options.tracks(C.TRACK_TYPE_AUDIO)
-            "字幕" -> timeline.actions() + listOf("加载外挂字幕" to {
-                val resume = player.playWhenReady
-                player.pause()
-                pickSubtitle { uri ->
-                    if (!released) {
-                        if (uri != null) timeline.load {
-                            contentResolver.openInputStream(uri) ?: throw IOException("无法打开字幕")
-                        }
-                        if (resume) player.play()
-                    }
-                }
-            }, "字幕样式" to options::subtitleStyle) + options.tracks(C.TRACK_TYPE_TEXT)
-            else -> emptyList()
-        }
-        panel(name, tracks) { action ->
-            if (!released) {
-                val at = player.currentPosition
-                replacement = { action(at) }
-                dialog.dismiss()
-            }
+    fun replaceWith(action: (Long) -> Unit) {
+        if (!released && replacement == null) {
+            val at = player.currentPosition
+            replacement = { action(at) }
+            finishSession()
         }
     }
-    val controls = attachControls(dialog, root, view, player, video, stream.method, server?.account?.displayName, ::openPanel)
+    fun subtitleSearch(service: String, text: String) {
+        fun <T> read(action: () -> T, display: (T) -> Unit) {
+            Thread {
+                val result = runCatching(action)
+                handler.post {
+                    if (!released) result.fold(display) { information(service, failureMessage(it)) }
+                }
+            }.start()
+        }
+        if (text.isBlank()) return information(service, "请输入片名")
+        read({ MediaServices.search(service, MediaServices.credentials(prefs, service), text) }) { rows ->
+            if (rows.isEmpty()) return@read information(service, "没有匹配的字幕")
+            choices("$service · 选择字幕（下载可能消耗额度）", rows.map { (name, id) ->
+                name to {
+                    read({ MediaServices.links(service, MediaServices.credentials(prefs, service), id) }) { links ->
+                        if (links.isEmpty()) information(service, "没有支持的字幕文件")
+                        else choices("加载字幕", links.map { (file, url) ->
+                            file to {
+                                read({ MediaServices.subtitle(url, file) }) { entries ->
+                                    val actions = entries.mapIndexed { index, (name, bytes) ->
+                                        name to { timeline.load(tag = "$service-$id-$index") { bytes.inputStream() } }
+                                    }
+                                    if (actions.size == 1) actions.first().second() else choices("选择包内字幕", actions)
+                                }
+                            }
+                        })
+                    }
+                }
+            })
+        }
+    }
+    fun trackChoices(name: String, remote: Boolean = false): List<Pair<String, () -> Unit>> = when (name) {
+            "音轨" -> options.tracks(C.TRACK_TYPE_AUDIO)
+            "字幕" -> {
+                val embedded = options.tracks(C.TRACK_TYPE_TEXT)
+                val serverSubs = stream.externalSubtitles.map { sub ->
+                    val tag = "server-${sub.index}"
+                    val mark = if (timeline.activeTag == tag) "✓  " else ""
+                    "${mark}服务器外挂 · ${sub.label}" to {
+                        val subOrigin = server?.origin ?: com.coveplayer.core.HttpsOrigin(sub.url)
+                        val client = subOrigin.resourceClient(stream.headers)
+                        val language = sub.language?.takeUnless { it.isBlank() || it == "und" }
+                        if (language != null) prefs.edit().remove("disabled").putString("text", language).apply()
+                        timeline.load(tag = tag) {
+                            @Suppress("DEPRECATION_ERROR")
+                            val req = okhttp3.Request.Builder().url(sub.url).build()
+                            client.newCall(req).execute().use { response ->
+                                @Suppress("DEPRECATION_ERROR")
+                                if (!response.isSuccessful) throw ServerError("下载字幕失败（HTTP ${response.code()}）")
+                                @Suppress("DEPRECATION_ERROR")
+                                val body = response.body() ?: throw ServerError("字幕内容为空")
+                                java.io.ByteArrayInputStream(readSubtitleBytes(body.byteStream()))
+                            }
+                        }
+                    }
+                }
+                val localSubs = sidecarSubtitles().map { (label, opener) ->
+                    val tag = "local-$label"
+                    val mark = if (timeline.activeTag == tag) "✓  " else ""
+                    "${mark}同目录 · $label" to { timeline.load(tag = tag, open = opener) }
+                }
+                val onlineSearch = if (!remote && server != null) listOf("在线搜索字幕" to {
+                    prompt("字幕语言代码（如 zh、zh-CN、en）", false) { language ->
+                        if (language.isBlank()) return@prompt
+                        Thread {
+                            try {
+                                val found = server.searchRemoteSubtitles(video.id, language)
+                                handler.post {
+                                    if (released) return@post
+                                    if (found.isEmpty()) information("在线字幕", "服务器没有找到可用字幕")
+                                    else choices("选择在线字幕", found.map { subtitle ->
+                                        val detail = listOf(subtitle.provider, subtitle.language, subtitle.format)
+                                            .filter { it.isNotBlank() }.joinToString(" · ")
+                                        "${subtitle.name}${if (detail.isBlank()) "" else " · $detail"}" to {
+                                            Thread {
+                                                try {
+                                                    server.downloadRemoteSubtitle(video.id, subtitle.id)
+                                                    handler.post {
+                                                        if (released) return@post
+                                                        information("在线字幕", "已下载 ${subtitle.name}")
+                                                        if (remoteVersion != null) replaceWith { at ->
+                                                            remoteVersion.invoke(stream.sourceId, at)
+                                                        }
+                                                    }
+                                                } catch (error: Exception) {
+                                                    handler.post { if (!released) information("在线字幕", failureMessage(error)) }
+                                                }
+                                            }.start()
+                                        }
+                                    })
+                                }
+                            } catch (error: Exception) {
+                                handler.post { if (!released) information("在线字幕", failureMessage(error)) }
+                            }
+                        }.start()
+                    }
+                }) else emptyList()
+                val providers = listOf("ASSRT", "OpenSubtitles").filter { MediaServices.configured(prefs, it) }.map { service ->
+                    "搜索 $service" to {
+                        choices(service, listOf(video.title to { subtitleSearch(service, video.title) }, "输入关键词" to {
+                            prompt("搜索 $service", false) { subtitleSearch(service, it) }
+                        }))
+                    }
+                }
+                val embeddedDelay = if (player.active.supportsEmbeddedSubtitleDelay && timeline.actions().isEmpty()) {
+                    listOf("内置字幕偏移 · ${player.active.embeddedSubtitleDelayMs} ms" to options::adjustEmbeddedSubtitleDelay)
+                } else emptyList()
+                if (remote) serverSubs + localSubs + embedded + listOf("卸载外挂字幕" to timeline::clear)
+                else timeline.actions() + embeddedDelay + onlineSearch + providers + listOf("加载外挂字幕" to {
+                    val resume = player.playWhenReady
+                    player.pause()
+                    pickSubtitle { uri ->
+                        if (!released) {
+                            if (uri != null) timeline.load(tag = "manual-$uri") {
+                                contentResolver.openInputStream(uri) ?: throw IOException("无法打开字幕")
+                            }
+                            if (resume) player.play()
+                        }
+                    }
+                }, "字幕样式" to options::subtitleStyle) + serverSubs + localSubs + embedded
+            }
+            else -> emptyList()
+        }
+    val sleep = Runnable { if (!released) dialog.dismiss() }
+    fun armSleep() {
+        handler.removeCallbacks(sleep)
+        if (host.until > 0) handler.postDelayed(sleep, (host.until - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
+    }
+    armSleep()
+    fun openPanel(name: String) {
+        when (name) {
+            "上一集", "下一集" -> if (remoteEpisode != null) {
+                if (!remoteEpisode(name == "下一集", ::replaceWith)) information("播放队列", "没有相邻项目")
+                return
+            }
+            "更多" -> return options.show(danmaku::menu, danmaku.toggleOption(), { openPanel("队列") },
+                castAction?.let { action -> { action(player.currentPosition) } },
+                if (discTitles) ({ openPanel("蓝光标题") }) else null,
+                ::openPanel)
+            "外部播放器" -> {
+                if (stream.hls || bluRay != null || stream.method == "Transcode" || stream.method == "DLNA")
+                    return information(name, "仅支持本地文件及直连媒体，暂不支持转码、光盘和投屏。")
+                try {
+                    host.closeExternal()
+                    val relay = MediaRelay(baseUpstream, stream.url)
+                    host.external = relay
+                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW)
+                        .setDataAndType(android.net.Uri.parse(relay.url), "video/*")
+                        .putExtra("position", player.currentPosition.coerceIn(0, Int.MAX_VALUE.toLong()).toInt())
+                    startActivity(android.content.Intent.createChooser(intent, "选择播放器"))
+                    dialog.dismiss()
+                } catch (error: Exception) {
+                    host.closeExternal()
+                    information(name, failureMessage(error))
+                }
+                return
+            }
+            "睡眠定时" -> {
+                val remaining = (host.until - android.os.SystemClock.elapsedRealtime() + 59999) / 60000
+                val state = when { host.endOfEpisode -> "播完本集"; host.until > 0 -> "剩余 $remaining 分钟"; else -> "未开启" }
+                return choices("睡眠定时 · $state", listOf(0, -1, 15, 30, 45, 60, 90).map { minutes ->
+                    val label = when (minutes) { 0 -> "关闭"; -1 -> "播完本集"; else -> "$minutes 分钟后" }
+                    label to {
+                        host.endOfEpisode = minutes == -1
+                        host.until = if (minutes > 0) android.os.SystemClock.elapsedRealtime() + minutes * 60000L else 0L
+                        armSleep()
+                    }
+                })
+            }
+            "弹幕" -> return danmaku.menu()
+            "倍速" -> return options.chooseSpeed()
+            "比例" -> return options.chooseAspect()
+            "播放信息" -> return options.showInfo()
+        }
+        val tracks = trackChoices(name)
+        panel(name, tracks, ::replaceWith)
+    }
+    val controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel)
+    val neighborRead = neighbors?.invoke { before, after ->
+        if (!released) controls.adjacent(before, after)
+    }
     val skip = object : Runnable {
         override fun run() {
             if (released || !player.isPlaying) return
+            sampleProgress()
+            player.monitorFrames()
             options.updateMarkedSection(controls.updateSkip)
             handler.postDelayed(this, 500)
         }
@@ -168,9 +551,31 @@ internal fun Activity.showPlayer(
     dialog.window?.apply {
         setLayout(MATCH_PARENT, MATCH_PARENT)
         addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (android.os.Build.VERSION.SDK_INT >= 28) {
+            attributes = attributes.apply {
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 19) {
+            @Suppress("DEPRECATION")
+            decorView.systemUiVisibility = android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                android.view.View.SYSTEM_UI_FLAG_FULLSCREEN or
+                android.view.View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                android.view.View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                android.view.View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                android.view.View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        }
     }
-    dialog.setOnDismissListener {
+    finishSession = finish@{
+        if (released) return@finish
         released = true
+        handler.removeCallbacks(sleep)
+        TvDiagnostics.record("停止 · 起播=$started 完播=$ended 异常=${failure != null}")
+        val advance = ended && !host.endOfEpisode
+        val retain = dialog.isShowing && (replacement != null || (advance && holdForNext))
+        remoteControl(null)
+        nextPrefetch?.cancel(true)
+        neighborRead?.cancel(true)
         segmentReader?.interrupt()
         timeline.release()
         danmaku.stop()
@@ -179,12 +584,26 @@ internal fun Activity.showPlayer(
         if (started) report(Event.STOP)
         controls.release()
         val position = if (started) player.currentPosition else stream.positionMs
-        player.release()
-        replacement?.invoke() ?: onClose(ended, failure, position)
+        mediaSession?.run { isActive = false; release() }
+        if (retain) host.hold(dialog) else host.cancel()
+        sourceLease?.close()
+        prefetch?.close()
+        player.release {
+            if (!isFinishing && !isDestroyed && ownsDialog(dialog)) {
+                if (replacement != null) {
+                    host.releaseWindow(dialog)
+                    replacement.invoke()
+                } else onClose(advance, failure, if (locallyCompleted) 0L else position)
+            }
+        }
     }
+    dialog.setOnDismissListener { finishSession() }
     var playing = false
     var requested = true
-    player.changed = {
+    player.changed = changed@{
+        if (released) return@changed
+        updateMediaSession()
+        controls.updateBuffering(player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
         if (playing != player.isPlaying) {
             playing = player.isPlaying
             danmaku.invalidate()
@@ -195,6 +614,9 @@ internal fun Activity.showPlayer(
                 controls.scheduleHide()
                 if (!started) {
                     started = true
+                    onStarted?.invoke()
+                    prefetch?.warm(stream.positionMs, options.creditsTarget(player.duration))
+                    nextPrefetch = prepareNext?.invoke()
                     report(Event.START)
                 }
                 handler.postDelayed(tick, 10000)
@@ -205,20 +627,66 @@ internal fun Activity.showPlayer(
             if (started) report(Event.PROGRESS)
         }
         if (player.playbackState == Player.STATE_ENDED) {
-            ended = true
-            dialog.dismiss()
+            val premature = stream.strm && stream.method != "Transcode" && video.durationMs > 0 &&
+                video.durationMs - player.currentPosition > maxOf(10_000L, video.durationMs / 20)
+            if (!started || premature) {
+                failure = if (premature) "STRM 播放提前结束" else "媒体尚未起播便已结束"
+            } else {
+                sampleProgress()
+                ended = naturalMs > 0L
+            }
+            if (ended && holdForNext && !host.endOfEpisode) finishSession() else dialog.dismiss()
         }
     }
     player.seeked = {
-        danmaku.invalidate()
+        naturalMs = 0L
+        previousPosition = -1L
+        if (settings.getInt("rangeMiB", 0) > 0) prefetch?.warm(player.currentPosition, null)
+        updateMediaSession()
+        danmaku.resetClock()
         if (started) report(Event.PROGRESS)
     }
-    player.failed = { message ->
+    player.failed = failed@{ message ->
+        if (released) return@failed
         failure = message
         dialog.dismiss()
     }
     player.start()
+    controls.updateBuffering(player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
     dialog.show()
+    remoteControl(RemotePlayback({
+        RemotePlaybackState(video.title, player.currentPosition, player.duration.coerceAtLeast(0), when {
+            player.playbackState == Player.STATE_ENDED -> "STOPPED"
+            player.playbackState == Player.STATE_BUFFERING -> "TRANSITIONING"
+            player.isPlaying -> "PLAYING"
+            else -> "PAUSED_PLAYBACK"
+        }, player.isCurrentMediaItemSeekable)
+    }, player::play, player::pause, player::seekTo, dialog::dismiss, choices = { kind ->
+        val selected = video.sources.firstOrNull { it.id == stream.sourceId }
+        when (kind) {
+            "version" -> if (remoteVersion == null) emptyList() else video.sources.map { version ->
+                "${if (version.id == stream.sourceId) "✓ " else ""}${version.name}" to {
+                    replaceWith { at -> remoteVersion(version.id, at) }
+                }
+            }
+            "audio" -> trackChoices("音轨", true) + if (remoteServerTrack == null) emptyList() else selected?.audio.orEmpty().map { track ->
+                "服务器 · ${track.label}" to { replaceWith { at -> remoteServerTrack(C.TRACK_TYPE_AUDIO, track.index, at) } }
+            }
+            "subtitle" -> trackChoices("字幕", true) + if (remoteServerTrack == null) emptyList() else
+                selected?.subtitles.orEmpty().filterNot { track -> stream.externalSubtitles.any { it.index == track.index } }.map { track ->
+                    "服务器 · ${track.label}" to { replaceWith { at -> remoteServerTrack(C.TRACK_TYPE_TEXT, track.index, at) } }
+                }
+            else -> emptyList()
+        }
+    }, episode = { next ->
+        when {
+            remoteEpisode != null -> remoteEpisode(next, ::replaceWith)
+            video.seriesId != null -> { openPanel(if (next) "下一集" else "上一集"); true }
+            else -> false
+        }
+    },
+        subtitle = { name, bytes -> timeline.load(tag = "phone-$name") { bytes.inputStream() } },
+        refreshSubtitleStyle = options::applySubtitleStyle))
     controls.reveal()
     return dialog
 }

@@ -10,24 +10,42 @@ import org.json.JSONObject
 
 // 云同步仅使用观影偏好白名单。队列和标记仅在用户明确选择时写入本地文件。
 internal object ProfileBackup {
-    private val flags = setOf("next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
-        "rememberSearch", "reduceEffects", "kernelFallback", "rememberKernel")
+    private val flags = setOf("detailWarm", "prefetch", "next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
+        "rememberSearch", "reduceEffects", "kernelFallback", "rememberKernel", "directResume", "simpleHud",
+        "hudLogo", "hudServer", "hudClock", "hudNetwork", "hudFollow", "hudHeat", "hudThumbnail", "hudOsd", "confirmExit")
     val numbers = mapOf(
+        "rangeMiB" to listOf(0, 8, 16, 32, 64, 128),
+        "seekForward" to (1..600).toList(), "seekBack" to (1..600).toList(),
+        "hudSeconds" to listOf(3, 5, 8, 10, 15, 30),
         "seekSeconds" to listOf(5, 10, 15, 30, 60),
+        "longPressSpeed" to listOf(20, 25, 30, 40),
+        "resumeBackSeconds" to listOf(0, 3, 5, 10),
+        "audioBoostDb" to listOf(0, 3, 6, 9, 12, 15),
+        "exoBufferSeconds" to listOf(0, 6, 12, 18, 30, 60),
         "mpvCacheMiB" to listOf(16, 32, 64, 128), "mdkBufferSeconds" to listOf(4, 8, 15, 30),
         "quality" to (0..3).toList(), "dmSize" to listOf(14, 18, 20, 24, 30),
         "dmOpacity" to listOf(30, 50, 70, 85, 100), "dmArea" to listOf(25, 50, 75, 100),
         "dmDuration" to listOf(4000, 6000, 8000, 10000, 12000)
     )
+    private val policies = setOf("关闭", "仅显示跳过按钮", "自动跳过")
     val labels = mapOf(
+        "skipIntroPolicy" to policies, "skipCreditsPolicy" to policies,
+        "completion" to setOf("原有逻辑", "85%", "90%", "95%", "98%"),
+        "sourceOrder" to setOf("自动选择", "优先直放", "优先高分辨率", "优先高码率", "优先 Dolby Vision", "优先 HDR", "优先低码率", "每次询问"),
+        "chineseSubs" to setOf("保留原文", "转简体", "转繁体"),
+        "assOverride" to setOf("原样", "仅缩放", "强制覆盖", "剥离特效"),
+        "cardSize" to setOf("大", "中", "小"),
+        "mpvShader" to setOf("关闭", "Anime4K A · 高效", "Anime4K B · 高效", "Anime4K C · 高效",
+            "Anime4K A · 画质", "Anime4K B · 画质", "Anime4K C · 画质", "FSR 1.0", "自适应锐化"),
         "mpvDecoder" to nativeDecoderModes, "mdkDecoder" to nativeDecoderModes,
         "kernel" to setOf(AUTO, EXO, "MPV", "MDK"),
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),
-        "homeType" to setOf("Movie,Series,Episode", "Movie", "Series", "Episode")
+        "homeType" to setOf("Movie,Series", "Movie,Series,Episode", "Movie", "Series", "Episode"),
+        "refreshRateMode" to RefreshRateMode.entries.map { it.name }.toSet()
     )
-    private val keys = flags + numbers.keys + labels.keys + setOf("speed", "audio", "text")
+    private val keys = flags + numbers.keys + labels.keys + setOf("speed", "audio", "text", "subtitleFont")
     private const val format = "CovePlayer-TV-preferences-v1"
     private const val maxBytes = 1024 * 1024
     private val marker = Regex("markers-.+-(start|end|credits)")
@@ -128,7 +146,13 @@ internal object ProfileBackup {
         if (speed != null && speed in speeds) set("speed", "倍速", speed)
         fun skip(field: String, key: String, name: String) {
             val value = source.optString(field)
-            if (value in listOf("off", "automatic", "showButton")) set(key, name, value == "automatic")
+            val policy = when (value) {
+                "off" -> "关闭"
+                "showButton" -> "仅显示跳过按钮"
+                "automatic" -> "自动跳过"
+                else -> return
+            }
+            set(key + "Policy", name, policy)
         }
         skip("introSkipPolicy", "skipIntro", "自动跳片头")
         skip("outroSkipPolicy", "skipCredits", "自动跳片尾")
@@ -209,6 +233,9 @@ internal object ProfileBackup {
                 value is Int && value in numbers[key].orEmpty() -> edit.putInt(key, value)
                 value is String && value in labels[key].orEmpty() -> edit.putString(key, value)
                 key in listOf("audio", "text") && value is String && value.length in 1..64 -> edit.putString(key, value)
+                key == "subtitleFont" && value is String && value.length in 1..100 &&
+                    value.substringAfterLast('/').substringAfterLast('\\') == value &&
+                    value.substringAfterLast('.').lowercase() in setOf("ttf", "otf", "ttc") -> edit.putString(key, value)
                 key == "speed" && value is Number && value.toFloat() in speeds ->
                     edit.putFloat(key, value.toFloat())
                 else -> throw ServerError("备份包含无效的偏好值")
