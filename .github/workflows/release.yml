@@ -1,0 +1,219 @@
+name: 发布 CovePlayer TV
+run-name: CovePlayer TV v${{ inputs.version }} (${{ inputs.build }}) · ${{ inputs.channel }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 版本号（正式版 0.1.0，尝鲜版 0.1.1-beta.1）
+        required: true
+        type: string
+      build:
+        description: Android versionCode（两个渠道共用，每次发布递增）
+        required: true
+        type: string
+      channel:
+        description: 发布渠道
+        type: choice
+        options: [尝鲜版, 正式版]
+        required: true
+      notes:
+        description: 本次更新说明（可选）
+        type: string
+
+permissions:
+  contents: read
+concurrency: tv-release
+
+env:
+  VERSION: ${{ inputs.version }}
+  BUILD: ${{ inputs.build }}
+  CHANNEL: ${{ inputs.channel }}
+  ABIS: arm64-v8a armeabi-v7a x86_64 x86
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: 核对版本与发布渠道
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pattern='^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
+          if [[ $CHANNEL == 尝鲜版 ]]; then pattern+='-beta[.][1-9][0-9]*'; fi
+          [[ $VERSION =~ $pattern$ && $BUILD =~ ^[1-9][0-9]{0,9}$ && $BUILD -le 2100000000 ]] || { echo '版本号、渠道或构建号不正确'; exit 1; }
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | [.tag_name, (.body | split("\n") | map(select(startswith("versionCode: "))) | first // "versionCode: 0" | split(" ")[1])] | @tsv' > releases.tsv
+          while read -r tag number; do
+            [[ $tag != "v$VERSION" && $number =~ ^[0-9]+$ && $BUILD -gt $number ]] || { echo "版本已发布或构建号未超过 $tag"; exit 1; }
+          done < releases.tsv
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: qianqi32/CovePlayer
+          ref: 14f1f579ead40308795f0341202b109dc768b8c8
+          sparse-checkout: |
+            assets/licenses
+            assets/shaders
+          path: build/cove
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: app-modern/mihomo/go.mod
+          cache-dependency-path: app-modern/mihomo/go.sum
+      - name: 准备 Android 工具链与播放内核
+        run: |
+          set -euo pipefail
+          sdkmanager 'platforms;android-37' 'build-tools;37.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          cd build/cove
+          mdk=third_party/fvp/android
+          mpv=build/media_kit_libs_android_video/v1.1.7
+          headers=build/windows/x64/libmpv/include
+          mkdir -p "$mdk" "$mpv" "$headers"
+          curl -fsSL --retry 3 https://github.com/wang-bin/mdk-sdk/releases/download/v0.32.0/mdk-sdk-android.7z -o mdk.7z
+          7z x -y -o"$mdk" mdk.7z
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/mpv-player/mpv/v0.39.0/libmpv/client.h -o "$headers/client.h"
+          for abi in $ABIS; do
+            for lib in mdk ffmpeg ass; do test -s "$mdk/mdk-sdk/lib/$abi/lib$lib.so"; done
+            curl -fsSL --retry 3 "https://github.com/media-kit/libmpv-android-video-build/releases/download/v1.1.7/default-$abi.jar" -o "$mpv/default-$abi.jar"
+          done
+          test -s assets/shaders/LICENSE && test -s assets/licenses/MDK-SDK-NOTICE.txt
+      - name: 构建公开版 APK
+        env:
+          COVE_TRAKT_CLIENT_ID: ${{ secrets.COVE_TRAKT_CLIENT_ID }}
+        run: |
+          set -euo pipefail
+          test -n "$COVE_TRAKT_CLIENT_ID"
+          bash gradlew --no-daemon --max-workers=2 -PcoveSource=build/cove -PcovePrivateConfig=false \
+            -PtvVersionCode="$BUILD" -PtvVersionName="$VERSION" :app-modern:assembleRelease :app-lite:assembleRelease
+          mkdir unsigned
+          for abi in $ABIS; do
+            cp "app-modern/build/outputs/apk/release/app-modern-$abi-release-unsigned.apk" "unsigned/CovePlayer-TV-$VERSION-$abi.apk"
+          done
+          cp app-lite/build/outputs/apk/release/app-lite-release-unsigned.apk "unsigned/CovePlayer-TV-Lite-$VERSION.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unsigned
+          path: unsigned/*.apk
+          retention-days: 1
+          overwrite: true
+          compression-level: 0
+
+  sign:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: unsigned
+          path: unsigned
+      - name: 核对包名、版本、架构与公开配置
+        run: |
+          set -euo pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1 | xargs dirname)
+          echo "TOOLS=$tools" >> "$GITHUB_ENV"
+          for abi in $ABIS lite; do
+            pkg=com.coveplayer.tv
+            file="unsigned/CovePlayer-TV-$VERSION-$abi.apk"
+            if [[ $abi == lite ]]; then
+              pkg+=.lite
+              file="unsigned/CovePlayer-TV-Lite-$VERSION.apk"
+            else
+              for lib in mdk mpv covemeta; do unzip -Z1 "$file" "lib/$abi/lib$lib.so"; done
+              unzip -Z1 "$file" assets/shaders/LICENSE assets/MDK-SDK-NOTICE.txt
+            fi
+            "$tools/aapt" dump badging "$file" > badging.txt
+            grep -F "package: name='$pkg' versionCode='$BUILD' versionName='$VERSION'" badging.txt
+            if [[ $abi != lite ]]; then grep -Fx "native-code: '$abi'" badging.txt; fi
+            unzip -p "$file" assets/cove-services.json | jq -e 'keys == ["traktId"] and (.traktId | length > 0)'
+          done
+          [[ $(find unsigned -name '*.apk' | wc -l) == 5 ]]
+      - name: 使用 TV 正式签名
+        env:
+          KEYSTORE: ${{ secrets.TV_KEYSTORE_BASE64 }}
+          PASSWORD: ${{ secrets.TV_KEYSTORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/tv.p12"
+          trap 'rm -f "$key"' EXIT
+          printf '%s' "$KEYSTORE" | base64 -d > "$key"
+          unset KEYSTORE
+          mkdir signed
+          for file in unsigned/*.apk; do
+            dest="signed/$(basename "$file")"
+            "$TOOLS/apksigner" sign --ks "$key" --ks-key-alias coveplayer-tv --ks-pass env:PASSWORD \
+              --key-pass env:PASSWORD --v4-signing-enabled false --out "$dest" "$file"
+            "$TOOLS/apksigner" verify --verbose "$dest"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed
+          path: signed/*.apk
+          retention-days: 3
+          overwrite: true
+          compression-level: 0
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: signed
+          path: signed
+      - name: 上传并核对草稿附件后发布
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          api="repos/$GH_REPO/releases"
+          preview=false
+          latest=true
+          if [[ $CHANNEL == 尝鲜版 ]]; then preview=true; latest=false; fi
+          {
+            printf '%s\n\n' "$NOTES"
+            echo 'Android 6.0 及以上按系统架构选择 arm64-v8a、armeabi-v7a、x86_64 或 x86。Android 4.2 及以上的老电视和低内存盒子可选 Lite 通用包。'
+            echo
+            echo '可在「设置 → 备份与关于 → 更新渠道」选择正式版或尝鲜版。调试版用户请先备份，签名不同可能无法覆盖安装。'
+            echo
+            echo "[源码与构建流程](https://github.com/$GH_REPO/blob/$tag/.github/workflows/release.yml) · [Nextlib](https://github.com/anilbeesetti/nextlib) · [Mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.35) · [libmpv](https://github.com/media-kit/libmpv-android-video-build/releases/tag/v1.1.7)"
+            echo
+            echo "versionCode: $BUILD"
+          } > notes.md
+          gh api --paginate "$api" --jq ".[] | select(.tag_name == \"$tag\")" > existing.json
+          gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name' > tags.txt
+          if grep -Fxq "$tag" tags.txt; then echo '标签已存在，停止发布'; exit 1; fi
+          method=POST
+          endpoint=$api
+          if [[ -s existing.json ]]; then
+            jq -e -s 'length == 1 and .[0].draft' existing.json
+            method=PATCH
+            endpoint="$api/$(jq -r .id existing.json)"
+          fi
+          id=$(gh api -X "$method" "$endpoint" -f tag_name="$tag" -f name="CovePlayer TV $tag" \
+            -f target_commitish="$GITHUB_SHA" -F draft=true -F prerelease="$preview" -F body=@notes.md --jq .id)
+          gh release upload "$tag" signed/*.apk --clobber
+          gh api "$api/$id" > draft.json
+          jq -e --arg commit "$GITHUB_SHA" '.draft and .target_commitish == $commit and (.assets | length == 5)' draft.json
+          for file in signed/*.apk; do
+            jq -e --arg name "$(basename "$file")" --argjson size "$(stat -c%s "$file")" \
+              'any(.assets[]; .name == $name and .size == $size and .state == "uploaded")' draft.json
+          done
+          gh api -X PATCH "$api/$id" -F draft=false -F prerelease="$preview" -f make_latest="$latest" --jq .html_url
