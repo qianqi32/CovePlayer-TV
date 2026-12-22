@@ -70,6 +70,7 @@ jobs:
         with:
           go-version-file: app-modern/mihomo/go.mod
           cache-dependency-path: app-modern/mihomo/go.sum
+      - uses: android-actions/setup-android@v3
       - name: 准备 Android 工具链与播放内核
         run: |
           set -euo pipefail
@@ -117,10 +118,13 @@ jobs:
         with:
           name: unsigned
           path: unsigned
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: build-tools;37.0.0
       - name: 核对包名、版本、架构与公开配置
         run: |
           set -euo pipefail
-          tools=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1 | xargs dirname)
+          tools="$ANDROID_HOME/build-tools/37.0.0"
           echo "TOOLS=$tools" >> "$GITHUB_ENV"
           for abi in $ABIS lite; do
             pkg=com.coveplayer.tv
