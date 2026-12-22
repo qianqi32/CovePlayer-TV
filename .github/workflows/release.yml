@@ -17,6 +17,9 @@ on:
         type: choice
         options: [尝鲜版, 正式版]
         required: true
+      replace_id:
+        description: 仅重发同版本时填写原 Release 数字 ID，常规发布留空
+        type: string
       notes:
         description: 本次更新说明（可选）
         type: string
@@ -29,6 +32,7 @@ env:
   VERSION: ${{ inputs.version }}
   BUILD: ${{ inputs.build }}
   CHANNEL: ${{ inputs.channel }}
+  REPLACE_ID: ${{ inputs.replace_id }}
   ABIS: arm64-v8a armeabi-v7a x86_64 x86
 
 jobs:
@@ -46,8 +50,13 @@ jobs:
           if [[ $CHANNEL == 尝鲜版 ]]; then pattern+='-beta[.][1-9][0-9]*'; fi
           [[ $VERSION =~ $pattern$ && $BUILD =~ ^[1-9][0-9]{0,9}$ && $BUILD -le 2100000000 ]] || { echo '版本号、渠道或构建号不正确'; exit 1; }
           gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | [.tag_name, (.body | split("\n") | map(select(startswith("versionCode: "))) | first // "versionCode: 0" | split(" ")[1])] | @tsv' > releases.tsv
+          if [[ -n $REPLACE_ID ]]; then
+            [[ $REPLACE_ID =~ ^[0-9]+$ ]]
+            gh api "repos/$GITHUB_REPOSITORY/releases/$REPLACE_ID" | jq -e --arg tag "v$VERSION" --arg channel "$CHANNEL" \
+              '.tag_name == $tag and (.draft | not) and (.immutable | not) and .prerelease == ($channel == "尝鲜版")'
+          fi
           while read -r tag number; do
-            [[ $tag != "v$VERSION" && $number =~ ^[0-9]+$ && $BUILD -gt $number ]] || { echo "版本已发布或构建号未超过 $tag"; exit 1; }
+            [[ ( $tag != "v$VERSION" || -n $REPLACE_ID ) && $number =~ ^[0-9]+$ && $BUILD -gt $number ]] || { echo "版本已发布或构建号未超过 $tag"; exit 1; }
           done < releases.tsv
       - uses: actions/checkout@v4
         with:
@@ -94,10 +103,14 @@ jobs:
       - name: 构建公开版 APK
         env:
           COVE_TRAKT_CLIENT_ID: ${{ secrets.COVE_TRAKT_CLIENT_ID }}
+          COVE_TRAKT_CLIENT_SECRET: ${{ secrets.COVE_TRAKT_CLIENT_SECRET }}
+          COVE_TMDB_READ_ACCESS_TOKEN: ${{ secrets.COVE_TMDB_READ_ACCESS_TOKEN }}
+          COVE_DANDAN_PLAY_APP_ID: ${{ secrets.COVE_DANDAN_PLAY_APP_ID }}
+          COVE_DANDAN_PLAY_APP_SECRET: ${{ secrets.COVE_DANDAN_PLAY_APP_SECRET }}
         run: |
           set -euo pipefail
           test -n "$COVE_TRAKT_CLIENT_ID"
-          bash gradlew --no-daemon --max-workers=2 -PcoveSource=build/cove -PcovePrivateConfig=false \
+          bash gradlew --no-daemon --max-workers=2 -PcoveSource=build/cove -PtvReleaseServices=true \
             -PtvVersionCode="$BUILD" -PtvVersionName="$VERSION" :app-modern:assembleRelease :app-lite:assembleRelease
           mkdir unsigned
           for abi in $ABIS; do
@@ -142,7 +155,7 @@ jobs:
             "$tools/aapt" dump badging "$file" > badging.txt
             grep -F "package: name='$pkg' versionCode='$BUILD' versionName='$VERSION'" badging.txt
             if [[ $abi != lite ]]; then grep -Fx "native-code: '$abi'" badging.txt; fi
-            unzip -p "$file" assets/cove-services.json | jq -e 'keys == ["traktId"] and (.traktId | length > 0)'
+            unzip -p "$file" assets/cove-services.json | jq -e 'keys == ["bundle", "iv"] and (.bundle | length > 0) and (.iv | length == 24)'
           done
           [[ $(find unsigned -name '*.apk' | wc -l) == 5 ]]
       - name: 使用 TV 正式签名
@@ -182,7 +195,7 @@ jobs:
         with:
           name: signed
           path: signed
-      - name: 上传并核对草稿附件后发布
+      - name: 核对附件并发布
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -201,6 +214,38 @@ jobs:
             # 保留跨渠道构建号检查所需的独立行。
             printf '\n<!--\nversionCode: %s\n-->\n' "$BUILD"
           } > notes.md
+          if [[ -n $REPLACE_ID ]]; then
+            gh api "$api/$REPLACE_ID" > original.json
+            jq -e --arg tag "$tag" '.tag_name == $tag and (.assets | length == 5) and (.immutable | not)' original.json
+            for file in signed/*.apk; do
+              name=$(basename "$file")
+              jq -e --arg name "$name" 'any(.assets[]; .name == $name)' original.json
+              mv "$file" "$file.pending"
+            done
+            # 先上传并核对五个新包，再切换下载名称，最后清理旧附件。
+            gh release upload "$tag" signed/*.pending --clobber
+            gh api "$api/$REPLACE_ID" > staged.json
+            for file in signed/*.pending; do
+              jq -e --arg name "$(basename "$file")" --argjson size "$(stat -c%s "$file")" \
+                'any(.assets[]; .name == $name and .size == $size and .state == "uploaded")' staged.json
+            done
+            for file in signed/*.pending; do
+              name=$(basename "$file" .pending)
+              old=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .id' original.json)
+              new=$(jq -r --arg name "$name.pending" '.assets[] | select(.name == $name) | .id' staged.json)
+              gh api -X PATCH "$api/assets/$old" -f name="$name.previous" --silent
+              if ! gh api -X PATCH "$api/assets/$new" -f name="$name" --silent; then
+                gh api -X PATCH "$api/assets/$old" -f name="$name" --silent
+                exit 1
+              fi
+            done
+            gh api -X PATCH "repos/$GH_REPO/git/refs/tags/$tag" -f sha="$GITHUB_SHA" -F force=false --silent
+            gh api -X PATCH "$api/$REPLACE_ID" -f target_commitish="$GITHUB_SHA" -F body=@notes.md --jq .html_url
+            for old in $(jq -r '.assets[].id' original.json); do
+              gh api -X DELETE "$api/assets/$old"
+            done
+            exit 0
+          fi
           gh api --paginate "$api" --jq ".[] | select(.tag_name == \"$tag\")" > existing.json
           gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name' > tags.txt
           if grep -Fxq "$tag" tags.txt; then echo '标签已存在，停止发布'; exit 1; fi

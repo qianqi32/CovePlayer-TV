@@ -47,7 +47,7 @@ internal enum class MetadataSource(val label: String) {
     val enabledKey get() = "metadataEnabled-$name"
 
     fun enabled(prefs: SharedPreferences, services: CoveServices) = prefs.getBoolean(enabledKey,
-        this == TMDB || this == TRAKT && services.traktId(prefs) != null)
+        this == TMDB || this == IMDB || this == TRAKT && services.traktId(prefs) != null)
 
     companion object {
         fun order(prefs: SharedPreferences): List<MetadataSource> {
@@ -112,7 +112,8 @@ internal class MetadataRepository(context: Context, private val account: Account
         var stale: MetadataResult? = null
         // Trakt 仅用于独立评分，不能抢占简介、海报等资料的来源顺序。
         val sources = if (only != null) listOf(only) else MetadataSource.order(settings).filter {
-            it != MetadataSource.TRAKT && it.enabled(settings, services)
+            it != MetadataSource.TRAKT && (it != MetadataSource.IMDB || settings.contains(it.endpointKey)) &&
+                it.enabled(settings, services)
         }
         for (source in sources) {
             if (Thread.currentThread().isInterrupted) return null
@@ -261,7 +262,17 @@ internal class MetadataRepository(context: Context, private val account: Account
 
     @Suppress("DEPRECATION_ERROR")
     private fun imdb(item: Video, settings: SharedPreferences): MetadataResult? {
-        val endpoint = settings.getString(MetadataSource.IMDB.endpointKey, null) ?: return null
+        val endpoint = settings.getString(MetadataSource.IMDB.endpointKey, null)
+        if (endpoint == null) {
+            val id = item.imdbId.takeIf { it.matches(Regex("tt[0-9]+")) } ?: return null
+            val body = JSONObject().put("query", "query Rating(\$id: ID!) { title(id: \$id) { id ratingsSummary { aggregateRating } } }")
+                .put("variables", JSONObject().put("id", id))
+            val request = get("https://api.graphql.imdb.com/")
+                .post(RequestBody.create(MediaType.parse("application/json"), body.toString())).build()
+            val title = JSONObject(fetch(request)).optJSONObject("data")?.optJSONObject("title") ?: return null
+            if (title.optString("id") != id) return null
+            return decode(MetadataSource.IMDB, JSONObject().put("rating", title.optJSONObject("ratingsSummary")?.opt("aggregateRating")))
+        }
         val query = "query Search(\$title: String!) { mainSearch(query: \$title, first: 10) { edges { node { entity { ... on Title { id titleText { text } originalTitleText { text } ratingsSummary { aggregateRating } releaseYear { year } } } } } } }"
         val body = JSONObject().put("query", query).put("variables", JSONObject().put("title", item.title))
         val reply = JSONObject(fetch(get(endpoint).post(RequestBody.create(MediaType.parse("application/json"), body.toString())).build()))

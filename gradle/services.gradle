@@ -1,12 +1,17 @@
 import groovy.json.JsonOutput
 import groovy.json.JsonSlurper
 
-// 只打包 TV 使用的字段。公开构建不能把本机密钥或其他服务的配置带入 APK。
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+
+// 发布仅从 Actions 环境读取应用凭据，避免误用开发机上的私人配置。
 abstract class CoveServiceAssets extends DefaultTask {
     @InputFile @Optional @PathSensitive(PathSensitivity.NONE)
     abstract RegularFileProperty getConfigFile()
     @Input abstract Property<Boolean> getPrivateBuild()
     @Input abstract Property<String> getPublicTraktId()
+    @Input abstract Property<Boolean> getReleaseServices()
+    @OutputDirectory abstract DirectoryProperty getSourceDir()
     @OutputDirectory abstract DirectoryProperty getOutputDir()
 
     @TaskAction void generate() {
@@ -24,7 +29,15 @@ abstract class CoveServiceAssets extends DefaultTask {
             field instanceof String ? field.trim() : ''
         }
         def services = [traktId: value('trakt', 'clientId')]
-        if (privateBuild.get()) {
+        if (releaseServices.get()) {
+            services = [traktId: publicTraktId.get(),
+                        traktSecret: System.getenv('COVE_TRAKT_CLIENT_SECRET'),
+                        tmdbToken: System.getenv('COVE_TMDB_READ_ACCESS_TOKEN'),
+                        dandanId: System.getenv('COVE_DANDAN_PLAY_APP_ID'),
+                        dandanSecret: System.getenv('COVE_DANDAN_PLAY_APP_SECRET'),
+                        dandanUrl: 'https://api.dandanplay.net']
+            if (services.values().any { !it?.trim() }) throw new GradleException('缺少发布服务配置')
+        } else if (privateBuild.get()) {
             if (!configFile.present) throw new GradleException('私人构建需要原版 config/cove_config.json')
             services.traktSecret = value('trakt', 'clientSecret')
             services.tmdbToken = value('tmdb', 'readAccessToken')
@@ -45,18 +58,35 @@ abstract class CoveServiceAssets extends DefaultTask {
         }
         def output = outputDir.file('cove-services.json').get().asFile
         output.parentFile.mkdirs()
-        output.setText(JsonOutput.toJson(services), 'UTF-8')
+        // Lite 支持 API 17。签名 APK 保证完整性，封装仅用于避免凭据明文出现在资源中。
+        def generator = KeyGenerator.getInstance('AES')
+        generator.init(256)
+        def key = generator.generateKey()
+        def cipher = Cipher.getInstance('AES/CBC/PKCS5Padding')
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        def payload = cipher.doFinal(JsonOutput.toJson(services).getBytes('UTF-8'))
+        output.setText(JsonOutput.toJson([iv: cipher.getIV().encodeBase64().toString(),
+            bundle: payload.encodeBase64().toString()]), 'UTF-8')
+        def javaFile = sourceDir.file('com/coveplayer/client/ServiceKey.java').get().asFile
+        javaFile.parentFile.mkdirs()
+        javaFile.setText("""package com.coveplayer.client;
+final class ServiceKey { static final String KEY = "${key.encoded.encodeBase64()}"; }
+""", 'UTF-8')
     }
 }
 
 def source = rootProject.file(findProperty('coveSource') ?: '../CovePlayer')
 def config = new File(source, 'config/cove_config.json')
 def includeSecrets = providers.gradleProperty('covePrivateConfig').orNull == 'true'
+def releaseServicesEnabled = providers.gradleProperty('tvReleaseServices').orNull == 'true'
 androidComponents.onVariants(androidComponents.selector().all()) { variant ->
     def generate = tasks.register("generate${variant.name.capitalize()}CoveServices", CoveServiceAssets) {
-        if (config.isFile()) configFile.set(config)
+        if (!releaseServicesEnabled && config.isFile()) configFile.set(config)
         privateBuild.set(includeSecrets)
+        releaseServices.set(releaseServicesEnabled)
+        outputs.upToDateWhen { !releaseServicesEnabled }
         publicTraktId.set(providers.environmentVariable('COVE_TRAKT_CLIENT_ID').orElse(''))
     }
+    variant.sources.java.addGeneratedSourceDirectory(generate, { it.sourceDir })
     variant.sources.assets.addGeneratedSourceDirectory(generate, { it.outputDir })
 }
