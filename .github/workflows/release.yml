@@ -195,14 +195,11 @@ jobs:
           latest=true
           if [[ $CHANNEL == 尝鲜版 ]]; then preview=true; latest=false; fi
           {
-            printf '%s\n\n' "$NOTES"
-            echo 'Android 6.0 及以上按系统架构选择 arm64-v8a、armeabi-v7a、x86_64 或 x86。Android 4.2 及以上的老电视和低内存盒子可选 Lite 通用包。'
-            echo
-            echo '可在「设置 → 备份与关于 → 更新渠道」选择正式版或尝鲜版。调试版用户请先备份，签名不同可能无法覆盖安装。'
-            echo
-            echo "[源码与构建流程](https://github.com/$GH_REPO/blob/$tag/.github/workflows/release.yml) · [Nextlib](https://github.com/anilbeesetti/nextlib) · [Mihomo](https://github.com/MetaCubeX/mihomo/tree/v1.19.35) · [libmpv](https://github.com/media-kit/libmpv-android-video-build/releases/tag/v1.1.7)"
-            echo
-            echo "versionCode: $BUILD"
+            if [[ -n $NOTES ]]; then printf '%s\n\n' "$NOTES"; fi
+            echo '- **现代版** · Android 6.0+，按设备架构下载。'
+            echo '- **Lite 版** · Android 4.2+，适合老电视和低内存盒子。'
+            # 保留跨渠道构建号检查所需的独立行。
+            printf '\n<!--\nversionCode: %s\n-->\n' "$BUILD"
           } > notes.md
           gh api --paginate "$api" --jq ".[] | select(.tag_name == \"$tag\")" > existing.json
           gh api --paginate "repos/$GH_REPO/tags" --jq '.[].name' > tags.txt
