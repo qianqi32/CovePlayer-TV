@@ -9,7 +9,10 @@ import okhttp3.RequestBody
 import org.json.JSONObject
 import java.util.concurrent.TimeUnit
 
-internal class TraktAccount(private val prefs: SharedPreferences, private val clientId: String) {
+internal class TraktAccount(private val prefs: SharedPreferences, private val clientId: String,
+                            private val apiBase: String = "https://api.trakt.tv",
+                            private val authBase: String = "https://auth.trakt.tv",
+                            private val requiresSecret: Boolean = true) {
     private val client = http.newBuilder().callTimeout(15, TimeUnit.SECONDS).build()
 
     class Activation(json: JSONObject) {
@@ -24,7 +27,7 @@ internal class TraktAccount(private val prefs: SharedPreferences, private val cl
     @Suppress("DEPRECATION_ERROR", "DEPRECATION")
     private fun oauth(path: String, body: JSONObject): JSONObject? {
         body.put("client_id", clientId)
-        val request = Request.Builder().url("https://auth.trakt.tv/oauth/$path")
+        val request = Request.Builder().url(authBase + "/oauth/" + path)
             .header("Content-Type", "application/json").header("trakt-api-version", "2")
             .header("trakt-api-key", clientId).post(RequestBody.create(null, body.toString())).build()
         client.newCall(request).execute().use { response ->
@@ -43,8 +46,9 @@ internal class TraktAccount(private val prefs: SharedPreferences, private val cl
         if (now >= activation.expires) throw ServerError("Trakt 设备码已过期，请重新授权")
         if (now < activation.next) return false
         activation.next = now + activation.interval
-        val response = oauth("device/token", JSONObject().put("code", activation.code)
-            .put("client_secret", secret)) ?: return false
+        val body = JSONObject().put("code", activation.code)
+        if (requiresSecret) body.put("client_secret", secret)
+        val response = oauth("device/token", body) ?: return false
         save(response, secret)
         return true
     }
@@ -67,9 +71,11 @@ internal class TraktAccount(private val prefs: SharedPreferences, private val cl
         val data = if (prefs.getBoolean("traktEncrypted", false)) TokenKey.decrypt("trakt-$clientId", value) else value
         val saved = JSONObject(data)
         if (saved.getLong("expires") > System.currentTimeMillis() / 1000 + 120) return saved.getString("access")
-        val secret = saved.getString("secret")
-        val response = oauth("token", JSONObject().put("refresh_token", saved.getString("refresh"))
-            .put("client_secret", secret).put("redirect_uri", "coveplayer://oauth/trakt").put("grant_type", "refresh_token"))
+        val secret = saved.optString("secret")
+        val body = JSONObject().put("refresh_token", saved.getString("refresh"))
+            .put("redirect_uri", "coveplayer://oauth/trakt").put("grant_type", "refresh_token")
+        if (requiresSecret) body.put("client_secret", secret)
+        val response = oauth("token", body)
         return save(checkNotNull(response), secret)
     }
 }

@@ -2781,9 +2781,10 @@ class Browser(
     }
 
     private fun connectTrakt(clientId: String, offset: Int) {
-        val account = TraktAccount(prefs, clientId)
+        val service = services.traktService(prefs)
+        val account = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret)
         fun authorize(secret: String) {
-            if (secret.isBlank()) return information("Trakt", "Client Secret 不能为空")
+            if (service.requiresSecret && secret.isBlank()) return information(service.name, "Client Secret 不能为空")
             submit("正在申请设备码…", account::begin, recover = { information("Trakt", it) }) { activation ->
                 fun showCode(message: String) {
                     if (!visible) return
@@ -2799,11 +2800,12 @@ class Browser(
             }
         }
         val secret = services.traktSecret(clientId)
-        if (secret != null) authorize(secret) else prompt("输入自己的 Trakt Client Secret", true, ::authorize)
+        if (!service.requiresSecret) authorize("")
+        else if (secret != null) authorize(secret) else prompt("输入自己的 Trakt Client Secret", true, ::authorize)
     }
 
     private fun calendar(offset: Int = 0, trakt: Boolean = false, mine: Boolean = false) {
-        val clientId = if (trakt) services.traktId(prefs) ?: return configureTrakt() else null
+        val clientId = if (trakt) services.traktService(prefs).clientId.takeIf { it.isNotBlank() } ?: return configureTrakt() else null
         val day = java.util.Calendar.getInstance()
         day.add(java.util.Calendar.DAY_OF_YEAR, offset - 3)
         val format = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
@@ -2818,8 +2820,9 @@ class Browser(
                 } else {
                     val settings = prefs
                     submit("正在查询 Trakt…", {
-                        val token = if (mine) TraktAccount(settings, clientId).accessToken() else null
-                        BroadcastSchedule.trakt(date, clientId, token)
+                        val selected = services.traktService(settings)
+                        val token = if (mine) TraktAccount(settings, clientId, selected.apiBase, selected.authBase, selected.requiresSecret).accessToken() else null
+                        BroadcastSchedule.trakt(date, clientId, token, services.traktService(prefs).apiBase)
                     },
                         recover = { information("Trakt", it) }) { entries ->
                         schedule("Trakt · 选集搜索剧名", entries, startAtFirst = true, selectEpisode = ::traktEpisode)
@@ -2839,6 +2842,11 @@ class Browser(
             } else {
                 options.add("连接我的日历" to { connectTrakt(clientId, offset) })
             }
+            options.add("同步服务：${services.traktService(prefs).name}" to {
+                prefs.edit().putString("traktProvider", if (services.traktService(prefs).name == "Ducklog") "trakt" else "ducklog")
+                    .remove("traktAccount").remove("traktEncrypted").apply()
+                calendar(offset, true, false)
+            })
             options.add("更换 Client ID" to ::configureTrakt)
             if (prefs.contains("traktClientId")) options.add((if (services.traktId == null) "清除 Client ID" else "恢复内置 Client ID 并断开授权") to {
                 prefs.edit().remove("traktClientId").remove("traktAccount").remove("traktEncrypted").apply()
@@ -3978,3 +3986,5 @@ class Browser(
         }
     }
 }
+
+

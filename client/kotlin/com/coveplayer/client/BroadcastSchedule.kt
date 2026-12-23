@@ -42,11 +42,11 @@ internal object BroadcastSchedule {
     private val lastRequest = java.util.concurrent.ConcurrentHashMap<String, Long>()
 
     @Suppress("DEPRECATION_ERROR")
-    private fun get(host: String, path: String, traktId: String? = null, token: String? = null): String {
+    private fun get(host: String, path: String, traktId: String? = null, token: String? = null, baseUrl: String? = null): String {
         val wait = (lastRequest[host] ?: -550L) + 550L - SystemClock.elapsedRealtime()
         if (wait > 0) Thread.sleep(wait)
         lastRequest[host] = SystemClock.elapsedRealtime()
-        val request = Request.Builder().url("https://$host$path").header("Accept", "application/json")
+        val request = Request.Builder().url((baseUrl ?: ("https://" + host)) + path).header("Accept", "application/json")
         if (traktId != null) {
             require(host == "api.trakt.tv")
             request.header("Content-Type", "application/json").header("trakt-api-version", "2")
@@ -127,9 +127,9 @@ internal object BroadcastSchedule {
         }
     }
 
-    fun trakt(day: String, clientId: String, token: String?): List<Broadcast> {
+    fun trakt(day: String, clientId: String, token: String?, apiBase: String = "https://api.trakt.tv"): List<Broadcast> {
         val scope = if (token == null) "all" else "my"
-        val items = JSONArray(get("api.trakt.tv", "/calendars/$scope/shows/$day/1?extended=full", clientId, token))
+        val items = JSONArray(get("api.trakt.tv", "/calendars/$scope/shows/$day/1?extended=full", clientId, token, apiBase))
         val time = LocalTime()
         return (0 until items.length()).mapNotNull { i ->
             val item = items.getJSONObject(i)

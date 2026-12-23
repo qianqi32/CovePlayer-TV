@@ -16,10 +16,21 @@ internal class CoveServices private constructor(config: JSONObject) {
     val dandanId = config.optString("dandanId")
     val dandanSecret = config.optString("dandanSecret")
 
+    data class TraktService(val name: String, val clientId: String, val apiBase: String, val authBase: String, val requiresSecret: Boolean)
+
+    fun traktService(prefs: SharedPreferences): TraktService = if (prefs.getString("traktProvider", "trakt") == "ducklog") {
+        TraktService("Ducklog", DUCKLOG_CLIENT_ID, DUCKLOG_API, DUCKLOG_AUTH, false)
+    } else {
+        TraktService("Trakt", traktId(prefs).orEmpty(), "https://api.trakt.tv", "https://auth.trakt.tv", true)
+    }
+
     fun traktId(prefs: SharedPreferences) = prefs.getString("traktClientId", traktId)
     fun traktSecret(clientId: String) = traktSecret.takeIf { clientId == traktId }
 
     companion object {
+        private const val DUCKLOG_CLIENT_ID = "24e6e48b8946c9d03cd7fe6d8ced42fb121ab0fa2c4200a9"
+        private const val DUCKLOG_API = "https://ducklog-api.feifeiduck.cn"
+        private const val DUCKLOG_AUTH = "https://ducklog.feifeiduck.cn"
         private var instance: CoveServices? = null
 
         @Synchronized fun get(context: Context): CoveServices {

@@ -236,10 +236,11 @@ internal class MetadataRepository(context: Context, private val account: Account
     }
 
     private fun trakt(item: Video, settings: SharedPreferences): MetadataResult? {
-        val clientId = services.traktId(settings) ?: return null
+        val service = services.traktService(settings)
+        val clientId = service.clientId.takeIf { it.isNotBlank() } ?: return null
         val id = item.imdbId.takeIf { it.matches(Regex("tt[0-9]+")) } ?: return null
         val kind = if (item.series) "shows" else "movies"
-        val result = JSONObject(fetch(get("https://api.trakt.tv/$kind/$id/ratings")
+        val result = JSONObject(fetch(get(service.apiBase + "/" + kind + "/" + id + "/ratings")
             .header("trakt-api-version", "2").header("trakt-api-key", clientId).build()))
         if (result.optInt("votes") <= 0) return null
         return decode(MetadataSource.TRAKT, JSONObject().put("rating", result.opt("rating")))

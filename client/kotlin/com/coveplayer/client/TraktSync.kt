@@ -20,13 +20,14 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
     private val client = http.newBuilder().callTimeout(15, TimeUnit.SECONDS).build()
 
     fun scrobble(video: Video, position: Long, duration: Long, action: String) {
-        val clientId = CoveServices.get(context).traktId(prefs) ?: return
+        val service = CoveServices.get(context).traktService(prefs)
+        val clientId = service.clientId.takeIf { it.isNotBlank() } ?: return
         if (!prefs.contains("traktAccount") || duration <= 0L) return
         if (video.tmdbId <= 0 && video.tvdbId <= 0) return
         val percent = (position.coerceAtLeast(0L).toDouble() * 100.0 / duration).coerceIn(0.0, 100.0)
         Thread {
             try {
-                val token = TraktAccount(prefs, clientId).accessToken()
+                val token = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret).accessToken()
                 val ids = JSONObject().apply {
                     if (video.tvdbId > 0) put("tvdb", video.tvdbId)
                     if (video.tmdbId > 0) put("tmdb", video.tmdbId)
@@ -35,7 +36,7 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
                 val payload = if (video.series) JSONObject().put("episode", item)
                 else JSONObject().put("movie", item)
                 payload.put("progress", percent)
-                val request = Request.Builder().url("https://api.trakt.tv/scrobble/$action")
+                val request = Request.Builder().url(service.apiBase + "/scrobble/" + action)
                     .header("Authorization", "Bearer $token")
                     .header("trakt-api-version", "2")
                     .header("trakt-api-key", clientId)
@@ -50,14 +51,15 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
         }.start()
     }
     fun completed(video: Video) {
-        val clientId = CoveServices.get(context).traktId(prefs) ?: return
+        val service = CoveServices.get(context).traktService(prefs)
+        val clientId = service.clientId.takeIf { it.isNotBlank() } ?: return
         if (!prefs.contains("traktAccount")) return
         if (video.tmdbId <= 0 && video.tvdbId <= 0) return
         val key = "trakt-history-${clientId}-${video.id}"
         if (prefs.getBoolean(key, false)) return
         Thread {
             try {
-                val token = TraktAccount(prefs, clientId).accessToken()
+                val token = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret).accessToken()
                 val payload = if (video.series) {
                     val episodeIds = JSONObject().apply {
                         if (video.tvdbId > 0) put("tvdb", video.tvdbId)
@@ -75,7 +77,7 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
                         .put("ids", movieIds)
                         .put("watched_at", timestamp())))
                 }
-                val request = Request.Builder().url("https://api.trakt.tv/sync/history")
+                val request = Request.Builder().url(service.apiBase + "/sync/history")
                     .header("Authorization", "Bearer $token")
                     .header("trakt-api-version", "2")
                     .header("trakt-api-key", clientId)
