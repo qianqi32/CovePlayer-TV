@@ -299,6 +299,7 @@ class Browser(
         if (destroy) playbackHost.closeExternal()
         if (destroy) castSender?.close() else castSender?.cancelPending()
         closePhone()
+        transfer?.close()
         stopDlna()
         if (loading != null) render(library, "")
         cancelNavigation()
@@ -1151,22 +1152,26 @@ class Browser(
             playback.subtitle(name, bytes)
             return@phoneMain "已提交字幕加载，解析结果在电视显示"
         }
-        val file = phoneFontFile(name) ?: return@phoneMain "字体名称无效"
-        if (bytes.size !in 12..(8 * 1024 * 1024)) return@phoneMain "字体文件须在 8 MiB 以内"
+        installFont(name, bytes)
+    }
+
+    private fun installFont(name: String, bytes: ByteArray): String {
+        val file = phoneFontFile(name) ?: return "字体名称无效"
+        if (bytes.size !in 12..(8 * 1024 * 1024)) return "字体文件须在 8 MiB 以内"
         val tag = String(bytes, 0, 4, Charsets.ISO_8859_1)
-        if (tag !in listOf("OTTO", "true", "typ1", "\u0000\u0001\u0000\u0000")) return@phoneMain "字体文件格式无效"
+        if (tag !in listOf("OTTO", "true", "typ1", "\u0000\u0001\u0000\u0000")) return "字体文件格式无效"
         val sfnt = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.BIG_ENDIAN)
         val tables = sfnt.getShort(4).toInt() and 0xffff
-        if (tables !in 1..4096 || 12 + tables * 16 > bytes.size) return@phoneMain "字体文件表目录无效"
+        if (tables !in 1..4096 || 12 + tables * 16 > bytes.size) return "字体文件表目录无效"
         for (table in 0 until tables) {
             val offset = sfnt.getInt(12 + table * 16 + 8).toLong() and 0xffffffffL
             val length = sfnt.getInt(12 + table * 16 + 12).toLong() and 0xffffffffL
-            if (offset + length > bytes.size) return@phoneMain "字体文件表目录无效"
+            if (offset + length > bytes.size) return "字体文件表目录无效"
         }
-        if (file.exists()) return@phoneMain "同名字体已存在，请先重命名或删除"
+        if (file.exists()) return "同名字体已存在，请先重命名或删除"
         fontDirectory().mkdirs()
         file.writeBytes(bytes)
-        "字体已保存，重新播放后生效"
+        return "字体已保存，重新播放后生效"
     }
 
     private var proxyDialog: Dialog? = null
@@ -1937,8 +1942,76 @@ class Browser(
         }), input = input, back = ::localMedia)
     }
 
+    private var transfer: WifiTransferServer? = null
+    private val received get() = activity.filesDir.resolve("wifi-inbox")
+
+    private fun wifiTransfer() {
+        if (!lanHttpEnabled) return information("Wi-Fi 传片", "请先开启局域网 HTTP")
+        submit("正在查找本机地址…", { PhoneSetup.addresses() }) { addresses ->
+            if (addresses.isEmpty()) return@submit information("Wi-Fi 传片", "请连接可信局域网")
+            fun open(ip: java.net.Inet4Address) {
+                val server = try { WifiTransferServer(ip, received) } catch (_: java.io.IOException) {
+                    return information("Wi-Fi 传片", "无法监听当前网络地址")
+                }
+                transfer = server
+                val qr = android.widget.ImageView(activity).apply { setImageBitmap(PhoneSetup.qrBitmap(server.url)) }
+                val status = android.widget.TextView(activity).apply {
+                    setTextColor(TvDesign.TEXT)
+                    maxLines = 3
+                    gravity = android.view.Gravity.CENTER
+                }
+                val update = object : Runnable {
+                    override fun run() {
+                        if (transfer !== server) return
+                        val files = received.listFiles().orEmpty().filterNot { it.name.startsWith('.') }
+                        status.text = server.status + "\n已接收 ${files.size} 个文件 · " +
+                            files.sortedByDescending { it.lastModified() }.take(3).joinToString("、") { it.name }
+                        status.postDelayed(this, 650)
+                    }
+                }
+                panel("Wi-Fi 传片 · 配对码 ${server.code}", listOf("结束接收并查看文件" to ::inbox, "关闭" to {}),
+                    description = server.url, qr = qr, onDismiss = {
+                        status.removeCallbacks(update)
+                        if (transfer === server) transfer = null
+                        server.close()
+                    })
+                (qr.parent.parent as android.widget.LinearLayout).addView(status, 1)
+                update.run()
+                kotlin.concurrent.thread(name = "WifiTransfer") { server.serve() }
+            }
+            if (addresses.size == 1) open(addresses.first())
+            else choices("选择电视地址", addresses.map { ip -> ip.hostAddress.orEmpty() to { open(ip) } })
+        }
+    }
+
+    private fun inbox() {
+        val files = received.listFiles().orEmpty().filter { it.isFile && !it.name.startsWith('.') }.sortedBy { it.name }
+        val folder = LocalMedia.Entry(Uri.fromFile(received), "Wi-Fi 接收目录", true)
+        val rows = files.map { file -> file.name to {
+            val actions = mutableListOf<Pair<String, () -> Unit>>()
+            if (isVideoFile(file.name)) actions.add("播放" to {
+                playLocal(LocalMedia.Entry(Uri.fromFile(file), file.name), folder = folder, restore = ::inbox)
+            }) else if (isSidecarFile(file.name)) actions.add("选择影片加载附件" to {
+                choices("选择影片", files.filter { isVideoFile(it.name) }.map { movie -> movie.name to {
+                    val target = received.resolve(movie.nameWithoutExtension + "." + file.extension)
+                    if (target != file && (target.exists() || !file.renameTo(target))) information("关联附件", "同名附件已存在或无法重命名")
+                    else playLocal(LocalMedia.Entry(Uri.fromFile(movie), movie.name), folder = folder, restore = ::inbox)
+                } })
+            }) else actions.add("安装字幕字体" to {
+                submit("正在安装字体…", { installFont(file.name, file.readBytes()) }) { information("字幕字体", it) }
+            })
+            actions.add("删除" to { confirmDanger("删除文件", file.name, "删除") {
+                if (file.delete()) inbox() else information("删除失败", file.name)
+            } })
+            choices(file.name, actions)
+        } }
+        choices("Wi-Fi 接收目录", listOf("开始接收" to ::wifiTransfer) + rows)
+    }
+
     fun localMedia() {
         val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.add("Wi-Fi 传片" to ::wifiTransfer)
+        options.add("Wi-Fi 接收目录" to ::inbox)
         options.add("打开视频" to { pickVideo(false) })
         for (root in local.storageRoots()) options.add("浏览 ${root.name}" to { openDirectory(root) })
         options.add("下载管理" to { downloads() })

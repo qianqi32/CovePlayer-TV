@@ -33,6 +33,14 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
     class Account(val address: String, val name: String, val password: String, val alias: String)
 
     companion object {
+        fun qrBitmap(value: String): Bitmap {
+            val matrix = QRCodeWriter().encode(value, BarcodeFormat.QR_CODE, 384, 384)
+            val pixels = IntArray(matrix.width * matrix.height) { index ->
+                if (matrix[index % matrix.width, index / matrix.width]) Color.BLACK else Color.WHITE
+            }
+            return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.RGB_565)
+        }
+
         const val TIMEOUT = 120_000L
         private const val WORKBENCH_TIMEOUT = 30 * 60_000L
         private const val MAX_FONT = 8 * 1024 * 1024
@@ -57,13 +65,7 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
     @Volatile private var deadline = SystemClock.elapsedRealtime() + if (onVisit == null) TIMEOUT else 10 * 60_000L
     private var results = emptyList<PhoneChoice>()
 
-    fun code(): Bitmap {
-        val matrix = QRCodeWriter().encode(if (onVisit == null) "$url#$token" else url, BarcodeFormat.QR_CODE, 384, 384)
-        val pixels = IntArray(matrix.width * matrix.height) { index ->
-            if (matrix[index % matrix.width, index / matrix.width]) Color.BLACK else Color.WHITE
-        }
-        return Bitmap.createBitmap(pixels, matrix.width, matrix.height, Bitmap.Config.RGB_565)
-    }
+    fun code(): Bitmap = qrBitmap(if (onVisit == null) "$url#$token" else url)
 
     override fun close() {
         try { listener.close() } finally { client?.close() }
