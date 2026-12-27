@@ -71,7 +71,11 @@ private val tile = TvShapes.Md
 
 internal class HomeState {
     var section = Section.Feature.name
-    var infoFocused = false
+    var vertical = 0
+    var order = emptyList<String>()
+    var navigation by mutableStateOf<String?>(null)
+    val indices = mutableMapOf<String, Int>()
+    var infoFocused by mutableStateOf(false)
     var featureId: String? = null
     var artwork: String? = null
     var folders by mutableStateOf(emptyList<Folder>())
@@ -87,6 +91,7 @@ private data class HomeShelf(val key: String, val title: String, val height: Int
 @Composable
 internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader, state: HomeState, reduced: Boolean) {
     var folderError by remember(library) { mutableStateOf("") }
+    val loaded = remember(library) { mutableStateMapOf<String, Boolean>() }
     val features by key(library) { produceState<List<Video>>(emptyList()) {
         try {
             value = withContext(Dispatchers.IO) { browser.carousel(library) }
@@ -94,6 +99,8 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
             throw cancel
         } catch (error: Exception) {
             folderError = "轮播 · " + failureMessage(error)
+        } finally {
+            loaded[Section.Feature.name] = true
         }
     } }
     var posterMenu by remember(library) { mutableStateOf<Video?>(null) }
@@ -120,6 +127,8 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                 throw error
             } catch (error: Exception) {
                 folderError = "我的媒体库 · ${failureMessage(error)}"
+            } finally {
+                loaded[Section.Libraries.name] = true
             }
         }
     }
@@ -130,8 +139,14 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
     val libraryCounts by produceState<Map<String, Int>>(emptyMap(), library.server) {
         value = withContext(Dispatchers.IO) { library.server.libraryCounts() }
     }
-    var requested by remember(library) { mutableIntStateOf(4) }
-    var folderRequested by remember(library) { mutableIntStateOf(4) }
+    val previous = remember { state.order }
+    val savedKey = remember { state.section }
+    val savedOffset = remember { state.vertical }
+    val folderIndex = mediaFolders.indexOfFirst { "folder:${it.id}" == savedKey }
+    val rowIndex = order.indexOfFirst { it.name == savedKey || it == Section.LibraryShelves && savedKey.startsWith("folder:") }
+    var requested by remember { mutableIntStateOf(maxOf(4, rowIndex + 2)) }
+    var folderLimit by remember { mutableIntStateOf(4) }
+    val folderRequested = maxOf(folderLimit, folderIndex + 2)
     for (section in order.take(requested)) {
         if (section == Section.Resume || section == Section.Libraries || section == Section.LibraryShelves) continue
         LaunchedEffect(library, section) {
@@ -148,6 +163,8 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                 throw error
             } catch (error: Exception) {
                 folderError = "${section.title} · ${failureMessage(error)}"
+            } finally {
+                loaded[section.name] = true
             }
         }
     }
@@ -167,6 +184,8 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                     throw error
                 } catch (error: Exception) {
                     folderError = "${folder.name} · ${failureMessage(error)}"
+                } finally {
+                    loaded["folder:${folder.id}"] = true
                 }
             }
         }
@@ -180,6 +199,7 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                 if (failures.isNotEmpty()) folderError = failures.joinToString(" · ")
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { folderError = failureMessage(error) }
+            finally { loaded[Section.Resume.name] = true }
         }
     }
     val context = LocalContext.current
@@ -217,36 +237,64 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
     }
     val targets = remember { mutableMapOf<String, FocusRequester>() }
     fun targetOf(key: String) = targets.getOrPut(key) { FocusRequester() }
-    var active by remember { mutableStateOf(state.section.takeIf { it in sections } ?: navKey) }
-    val verticalScroll = rememberScrollState()
+    var active by remember { mutableStateOf(savedKey) }
+    var restoring by remember { mutableStateOf(true) }
+    val verticalScroll = rememberScrollState(savedOffset)
+    DisposableEffect(verticalScroll) { onDispose { state.vertical = verticalScroll.value } }
     val scope = rememberCoroutineScope()
     fun focus(key: String) {
+        restoring = false
         active = key
+        state.order = sections
         state.section = key
         if (key != featureKey) state.infoFocused = false
+        if (key != navKey) state.navigation = null
         if (key == Section.More.name) {
-            requested = order.size
-            folderRequested = mediaFolders.size
+            requested = minOf(order.size, requested + 4)
+            folderLimit = maxOf(folderRequested, minOf(mediaFolders.size, folderRequested + 4))
         } else if (key.startsWith("folder:")) {
             val id = key.removePrefix("folder:")
             val index = mediaFolders.indexOfFirst { it.id == id }
-            if (index >= 0) folderRequested = maxOf(folderRequested, index + 4)
+            if (index >= 0) folderLimit = maxOf(folderRequested, index + 4)
         } else if (key != navKey) {
             val index = order.indexOfFirst { it.name == key }
             if (index >= 0) requested = maxOf(requested, index + 4)
         }
     }
-    LaunchedEffect(Unit) { runCatching { targetOf(active).requestFocus() } }
-    LaunchedEffect(sections) {
-        if (active !in sections) runCatching { targetOf(navKey).requestFocus() }
+    fun pending(key: String): Boolean = when {
+        loaded[key] == true -> false
+        key == featureKey -> true
+        key.startsWith("folder:") -> showFolderShelves && (loaded[Section.Libraries.name] != true ||
+            mediaFolders.take(folderRequested).any { "folder:${it.id}" == key })
+        key == Section.Resume.name -> browser.aggregateResume && Section.Resume in order
+        else -> order.take(requested).any { it.name == key }
     }
-    LaunchedEffect(verticalScroll.value) {
-        if (verticalScroll.value > 0) {
-            if (requested < order.size) requested = order.size
-            if (folderRequested < mediaFolders.size) folderRequested = mediaFolders.size
-        }
+    val waiting = pending(active) && (active !in sections || restoring &&
+        active in listOf(Section.Libraries.name, Section.Resume.name))
+    LaunchedEffect(sections, waiting, active) {
+        if (waiting || !restoring && active in sections) return@LaunchedEffect
+        val old = if (restoring) previous else state.order
+        val index = old.indexOf(active)
+        val destination = if (active in sections) active else old.withIndex()
+            .filter { it.value in sections && it.value != navKey && it.value != Section.More.name }
+            .minByOrNull { kotlin.math.abs(it.index - index) }?.value
+            ?: sections.firstOrNull { it != navKey && it != Section.More.name } ?: navKey
+        val focusBeforeLayout = active
+        withFrameNanos { }
+        if (active != focusBeforeLayout || !restoring && active in sections) return@LaunchedEffect
+        if (destination == savedKey && previous == sections) verticalScroll.scrollTo(savedOffset)
+        if (active == focusBeforeLayout) targetOf(destination).requestFocus()
+    }
+    // 前一批全为空时继续按批加载，避免遥控器只能落在“更多”。
+    LaunchedEffect(requested, folderRequested, loaded.size, sections) {
+        if (order.take(requested).none { pending(it.name) && it != Section.LibraryShelves } &&
+            shelves.none { it.section != Section.More && it.section != Section.Libraries } && requested < order.size) requested += 4
+        if (showFolderShelves && folderRequested < mediaFolders.size &&
+            mediaFolders.take(folderRequested).all { loaded["folder:${it.id}"] == true } &&
+            shelves.none { it.folder != null }) folderLimit += 4
     }
     BackHandler(active != navKey || verticalScroll.value > 0) {
+        restoring = false
         if (!browser.cancelLoading()) {
             scope.launch {
                 if (reduced) verticalScroll.scrollTo(0) else verticalScroll.animateScrollTo(0)
@@ -265,6 +313,7 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
     var lastVerticalKeyAt by remember { mutableLongStateOf(0L) }
     BoxWithConstraints(Modifier.fillMaxSize().background(TvColors.Background).onPreviewKeyEvent { event ->
         if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+        restoring = false
         val now = event.nativeKeyEvent.eventTime
         val step = when (event.key) {
             Key.DirectionUp -> -1
@@ -292,7 +341,9 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                 else heroHeight - 25.dp + minOf(before, (end - screen + 25.dp).coerceAtLeast(0.dp))
             } else 0.dp
             val targetOffsetPx = with(density) { targetOffsetDp.roundToPx() }
-            LaunchedEffect(active, targetOffsetPx) {
+            LaunchedEffect(active, targetOffsetPx, restoring) {
+                if (restoring || active !in sections) return@LaunchedEffect
+                if (active == savedKey && previous == sections && verticalScroll.value == savedOffset) return@LaunchedEffect
                 if (reduced) verticalScroll.scrollTo(targetOffsetPx) else verticalScroll.animateScrollTo(targetOffsetPx)
             }
             val backdrop = if (browsing) {
@@ -315,7 +366,7 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
                             Feature(library, browser, features, state, loader, reduced, active, targetOf(featureKey),
                                 { focus(featureKey) }) { targetTint = it }
                         }
-                        HomeNavigation(library, loader, browser, targetOf(navKey)) { focus(navKey) }
+                        HomeNavigation(library, loader, browser, targetOf(navKey), state) { focus(navKey) }
                     }
                     val onPosterAmbient: ((Color) -> Unit)? = if (reduced) null else { c -> targetTint = c }
                     for (shelf in shelves) {
@@ -438,7 +489,7 @@ internal fun HomeScreen(library: Library, browser: Browser, loader: ImageLoader,
 
 @Composable
 internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Browser,
-                           target: FocusRequester, focus: () -> Unit) {
+                           target: FocusRequester, home: HomeState? = null, focus: () -> Unit) {
     val clockSize = with(LocalDensity.current) { 13.sp.toPx() }
     val server = library.server
     val account = server.account
@@ -460,6 +511,7 @@ internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Brow
     }
     val icons = remember { linkedMapOf("首页" to R.drawable.nav_home, "媒体库" to R.drawable.nav_library,
         "收藏" to R.drawable.nav_favorite, "搜索" to R.drawable.nav_search, "设置" to R.drawable.nav_settings) }
+    val entry = home?.navigation ?: library.section
     Box(Modifier.fillMaxWidth().padding(horizontal = TvDesign.SAFE_H.dp, vertical = 18.dp)) {
         var accountFocus by remember { mutableStateOf(false) }
         var serverMenuOpen by remember { mutableStateOf(false) }
@@ -469,9 +521,10 @@ internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Brow
                 Modifier
                     .widthIn(max = 184.dp)
                     .scale(accountScale)
+                    .then(if (entry == "account") Modifier.focusRequester(target) else Modifier)
                     .onFocusChanged {
                         accountFocus = it.isFocused
-                        if (it.isFocused) focus()
+                        if (it.isFocused) { home?.navigation = "account"; focus() }
                     }
                     .clip(pill)
                     .background(if (accountFocus || serverMenuOpen) TvColors.FocusSurface else TvColors.Overlay.copy(alpha = 0.72f))
@@ -563,10 +616,10 @@ internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Brow
                 Row(
                     Modifier
                         .height(27.dp)
-                        .then(if (selected) Modifier.focusRequester(target) else Modifier)
+                        .then(if (label == entry || home == null && selected) Modifier.focusRequester(target) else Modifier)
                         .onFocusChanged {
                             focused = it.isFocused
-                            if (focused) focus()
+                            if (focused) { home?.navigation = label; focus() }
                         }
                         .clip(pill)
                         .background(fill)
@@ -600,19 +653,13 @@ private fun Feature(library: Library, browser: Browser, videos: List<Video>, sta
     val video = videos[index]
     var infoHasFocus by remember { mutableStateOf(false) }
     val details = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        if (active == Section.Feature.name && state.infoFocused) {
-            withFrameNanos { }
-            details.requestFocus()
-            state.infoFocused = false
-        }
-    }
+    val playButton = remember { FocusRequester() }
     val resume = library.resume.firstOrNull { it.id == video.id || video.series && it.seriesId == video.id }
     val playable = resume ?: video
     fun change(step: Int) {
         state.infoFocused = false
         index = (index + step + videos.size) % videos.size
-        target.requestFocus()
+        playButton.requestFocus()
     }
     LaunchedEffect(active, index) {
         state.featureId = video.id
@@ -700,7 +747,9 @@ private fun Feature(library: Library, browser: Browser, videos: List<Video>, sta
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
             Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 val label = if (playable.positionMs > 0) "继续观看　" + timeLabel(playable.positionMs) else "播放"
-                TvButton(label, Modifier.focusRequester(target).onFocusChanged { if (it.isFocused) focus() }
+                TvButton(label, Modifier.focusRequester(playButton)
+                    .then(if (!state.infoFocused) Modifier.focusRequester(target) else Modifier)
+                    .onFocusChanged { if (it.isFocused) { state.infoFocused = false; focus() } }
                     .onPreviewKeyEvent {
                         if (it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         when (it.key) {
@@ -712,7 +761,9 @@ private fun Feature(library: Library, browser: Browser, videos: List<Video>, sta
                     }, icon = R.drawable.detail_play,
                     variant = if (active == Section.Navigation.name || active == Section.Feature.name && !infoHasFocus) TvButtonVariant.Primary else TvButtonVariant.Secondary
                 ) { browser.playFeature(library, playable) }
-                TvButton("影片信息", Modifier.focusRequester(details).onFocusChanged { infoHasFocus = it.isFocused; if (it.isFocused) focus() }
+                TvButton("影片信息", Modifier.focusRequester(details)
+                    .then(if (state.infoFocused) Modifier.focusRequester(target) else Modifier)
+                    .onFocusChanged { infoHasFocus = it.isFocused; if (it.isFocused) { state.infoFocused = true; focus() } }
                     .onPreviewKeyEvent {
                         if (it.type != KeyEventType.KeyDown || it.key != Key.DirectionRight) return@onPreviewKeyEvent false
                         change(1)
@@ -756,7 +807,8 @@ private fun Shelf(title: String, key: String, height: Int, state: HomeState, tar
                   onTitleClick: (() -> Unit)? = null,
                   longClick: ((Int) -> Unit)? = null,
                   content: @Composable (Int, Boolean, Modifier) -> Unit) {
-    val initial = ids.indexOf(state.selected[key]).coerceAtLeast(0)
+    val initial = ids.indexOf(state.selected[key]).takeIf { it >= 0 }
+        ?: (state.indices[key] ?: 0).coerceIn(0, ids.lastIndex.coerceAtLeast(0))
     var selected by remember(ids) { mutableIntStateOf(initial) }
     val visibleCount = if (height == 260) 7 else 5
     val saved = state.scroll[key]?.takeIf { initial in it.first until it.first + visibleCount }
@@ -767,6 +819,18 @@ private fun Shelf(title: String, key: String, height: Int, state: HomeState, tar
             val visible = list.layoutInfo.visibleItemsInfo
             if (visible.isEmpty() || visible.any { it.index == selected }) selected
             else list.firstVisibleItemIndex.coerceAtMost(ids.lastIndex)
+        }
+    }
+    var lastIds by remember { mutableStateOf(ids) }
+    LaunchedEffect(ids) {
+        val changed = lastIds != ids
+        lastIds = ids
+        if (changed && ids.isNotEmpty() && state.section == key) {
+            if (list.layoutInfo.visibleItemsInfo.none { it.index == initial }) list.scrollToItem(initial)
+            withFrameNanos { }
+            if (state.section == key && selected == initial && list.layoutInfo.visibleItemsInfo.any { it.index == initial }) {
+                target.requestFocus()
+            }
         }
     }
     DisposableEffect(list) {
@@ -792,6 +856,7 @@ private fun Shelf(title: String, key: String, height: Int, state: HomeState, tar
                         if (focused) {
                             selected = index
                             state.selected[key] = id
+                            state.indices[key] = index
                             focus()
                         }
                     }.then(if (longClick != null && id != "__see_all__") {

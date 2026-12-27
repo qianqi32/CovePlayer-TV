@@ -29,6 +29,7 @@ class MainActivity : Activity() {
     private var client: okhttp3.OkHttpClient? = null
     private var images: Picasso? = null
     private var homeSectionKey = Section.Feature.name
+    private val selectedIndices = mutableMapOf<String, Int>()
     private val selectedIds = mutableMapOf<String, String>()
     private var homeFolders = emptyList<Folder>()
     private var episodeLayout = 0
@@ -186,6 +187,7 @@ class MainActivity : Activity() {
         shelf.adapter = null
         if (library == null || library.images !== client) {
             homeSectionKey = Section.Feature.name
+            selectedIndices.clear()
             selectedIds.clear()
             homeFolders = emptyList()
             images?.shutdown()
@@ -446,13 +448,15 @@ class MainActivity : Activity() {
             val height = if (mode != 0) 64 else (if (landscape) 158 else 214)
                 .coerceAtMost((config.screenHeightDp - 260).coerceAtLeast(106))
             val saved = if (query.home) videos.indexOfFirst { it.id == selectedIds[homeSectionKey] } else -1
-            val index = if (saved >= 0) saved else start.coerceIn(0, videos.lastIndex.coerceAtLeast(0))
+            val fallback = if (query.home) selectedIndices[homeSectionKey] ?: start else start
+            val index = if (saved >= 0) saved else fallback.coerceIn(0, videos.lastIndex.coerceAtLeast(0))
             preview(item ?: videos.getOrNull(index)?.takeIf { query.home })
             shelf.layoutManager = GridLayoutManager(this, columns)
             shelf.visibility = if (videos.isEmpty()) View.GONE else View.VISIBLE
             shelf.adapter = Videos(videos, loader, landscape, (height * resources.displayMetrics.density).toInt(), mode, {
                 if (query.home) {
                     preview(videos[it])
+                    selectedIndices[homeSectionKey] = it
                     selectedIds[homeSectionKey] = videos[it].id
                     library.row = if (homeSectionKey == Section.Resume.name) 1 else 0
                 }
@@ -483,7 +487,8 @@ class MainActivity : Activity() {
             }
         }
         val index = if (query.home && homeSectionKey == Section.Feature.name) {
-            library.videos.indexOfFirst { it.id == selectedIds[homeSectionKey] }.coerceAtLeast(0)
+            library.videos.indexOfFirst { it.id == selectedIds[homeSectionKey] }.takeIf { it >= 0 }
+                ?: (selectedIndices[homeSectionKey] ?: 0).coerceAtMost(library.videos.lastIndex.coerceAtLeast(0))
         } else library.focus
         if (query.home) {
             data class HomeTab(val key: String, val title: String, val section: Section? = null, val folder: Folder? = null)
