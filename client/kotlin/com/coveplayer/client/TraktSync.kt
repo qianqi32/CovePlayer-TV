@@ -22,18 +22,18 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
     fun scrobble(video: Video, position: Long, duration: Long, action: String) {
         val service = CoveServices.get(context).traktService(prefs)
         val clientId = service.clientId.takeIf { it.isNotBlank() } ?: return
-        if (!prefs.contains("traktAccount") || duration <= 0L) return
-        if (video.tmdbId <= 0 && video.tvdbId <= 0) return
+        if (!prefs.contains(service.accountKey) || duration <= 0L) return
+        if (video.series || video.tmdbId <= 0 && video.tvdbId <= 0) return
         val percent = (position.coerceAtLeast(0L).toDouble() * 100.0 / duration).coerceIn(0.0, 100.0)
         Thread {
             try {
-                val token = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret).accessToken()
+                val token = TraktAccount(prefs, service).accessToken()
                 val ids = JSONObject().apply {
                     if (video.tvdbId > 0) put("tvdb", video.tvdbId)
                     if (video.tmdbId > 0) put("tmdb", video.tmdbId)
                 }
                 val item = JSONObject().put("ids", ids)
-                val payload = if (video.series) JSONObject().put("episode", item)
+                val payload = if (video.kind == "Episode") JSONObject().put("episode", item)
                 else JSONObject().put("movie", item)
                 payload.put("progress", percent)
                 val request = Request.Builder().url(service.apiBase + "/scrobble/" + action)
@@ -53,14 +53,14 @@ internal class TraktSync(private val context: Context, private val prefs: Shared
     fun completed(video: Video) {
         val service = CoveServices.get(context).traktService(prefs)
         val clientId = service.clientId.takeIf { it.isNotBlank() } ?: return
-        if (!prefs.contains("traktAccount")) return
-        if (video.tmdbId <= 0 && video.tvdbId <= 0) return
+        if (!prefs.contains(service.accountKey)) return
+        if (video.series || video.tmdbId <= 0 && video.tvdbId <= 0) return
         val key = "trakt-history-${clientId}-${video.id}"
         if (prefs.getBoolean(key, false)) return
         Thread {
             try {
-                val token = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret).accessToken()
-                val payload = if (video.series) {
+                val token = TraktAccount(prefs, service).accessToken()
+                val payload = if (video.kind == "Episode") {
                     val episodeIds = JSONObject().apply {
                         if (video.tvdbId > 0) put("tvdb", video.tvdbId)
                         if (video.tmdbId > 0) put("tmdb", video.tmdbId)

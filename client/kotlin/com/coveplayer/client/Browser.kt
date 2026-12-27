@@ -2780,17 +2780,17 @@ class Browser(
         }
     }
 
-    private fun connectTrakt(clientId: String, offset: Int) {
-        val service = services.traktService(prefs)
-        val account = TraktAccount(prefs, clientId, service.apiBase, service.authBase, service.requiresSecret)
+    private fun connectTrakt(service: CoveServices.TraktService, offset: Int) {
+        val clientId = service.clientId
+        val account = TraktAccount(prefs, service)
         fun authorize(secret: String) {
             if (service.requiresSecret && secret.isBlank()) return information(service.name, "Client Secret 不能为空")
-            submit("正在申请设备码…", account::begin, recover = { information("Trakt", it) }) { activation ->
+            submit("正在申请设备码…", account::begin, recover = { information(service.name, it) }) { activation ->
                 fun showCode(message: String) {
                     if (!visible) return
-                    panel("Trakt · $message", listOf("已授权，检查连接" to {
+                    panel("${service.name} · $message", listOf("已授权，检查连接" to {
                         submit("正在确认授权…", { account.confirm(activation, secret) },
-                            recover = { information("Trakt", it) }) { connected ->
+                            recover = { information(service.name, it) }) { connected ->
                             if (connected) calendar(offset, trakt = true, mine = true)
                             else showCode("尚未收到授权，请稍后再检查")
                         }
@@ -2805,7 +2805,13 @@ class Browser(
     }
 
     private fun calendar(offset: Int = 0, trakt: Boolean = false, mine: Boolean = false) {
-        val clientId = if (trakt) services.traktService(prefs).clientId.takeIf { it.isNotBlank() } ?: return configureTrakt() else null
+        val settings = prefs
+        val service = services.traktService(settings)
+        if (trakt && service.clientId.isBlank()) return choices("同步服务", listOf(
+            "配置 Trakt Client ID" to ::configureTrakt, "使用 DuckLog" to {
+                settings.edit().putString("traktProvider", "ducklog").apply()
+                calendar(offset, true)
+            }))
         val day = java.util.Calendar.getInstance()
         day.add(java.util.Calendar.DAY_OF_YEAR, offset - 3)
         val format = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
@@ -2815,50 +2821,46 @@ class Browser(
             day.add(java.util.Calendar.DAY_OF_YEAR, 1)
             val prefix = if (offset + delta == 0) "✓  今天  " else ""
             "$prefix$date   $weekday" to {
-                if (clientId == null) {
+                if (!trakt) {
                     browse(Query("播出日历 · $date", type = "Episode", airDate = date))
                 } else {
-                    val settings = prefs
-                    submit("正在查询 Trakt…", {
-                        val selected = services.traktService(settings)
-                        val token = if (mine) TraktAccount(settings, clientId, selected.apiBase, selected.authBase, selected.requiresSecret).accessToken() else null
-                        BroadcastSchedule.trakt(date, clientId, token, services.traktService(prefs).apiBase)
-                    },
-                        recover = { information("Trakt", it) }) { entries ->
-                        schedule("Trakt · 选集搜索剧名", entries, startAtFirst = true, selectEpisode = ::traktEpisode)
+                    submit("正在查询 ${service.name}…", {
+                        val token = if (mine) TraktAccount(settings, service).accessToken() else null
+                        BroadcastSchedule.trakt(date, service, token)
+                    }, recover = { information(service.name, it) }) { entries ->
+                        schedule("${service.name} · 选集搜索剧名", entries, startAtFirst = true, selectEpisode = ::traktEpisode)
                     }
                 }
             }
         }.toMutableList()
         options.add("上一周" to { calendar(offset - 7, trakt, mine) })
         options.add("下一周" to { calendar(offset + 7, trakt, mine) })
-        if (clientId != null) {
-            if (prefs.contains("traktAccount")) {
+        if (trakt) {
+            if (settings.contains(service.accountKey)) {
                 options.add((if (mine) "公共日历" else "我的日历") to { calendar(offset, true, !mine) })
-                options.add("从本机移除 Trakt 授权" to {
-                    prefs.edit().remove("traktAccount").remove("traktEncrypted").apply()
+                options.add("从本机移除 ${service.name} 授权" to {
+                    settings.edit().remove(service.accountKey).remove(service.encryptedKey).apply()
                     calendar(offset, true)
                 })
             } else {
-                options.add("连接我的日历" to { connectTrakt(clientId, offset) })
+                options.add("连接我的日历" to { connectTrakt(service, offset) })
             }
-            options.add("同步服务：${services.traktService(prefs).name}" to {
-                prefs.edit().putString("traktProvider", if (services.traktService(prefs).name == "Ducklog") "trakt" else "ducklog")
-                    .remove("traktAccount").remove("traktEncrypted").apply()
+            options.add("同步服务：${service.name}" to {
+                settings.edit().putString("traktProvider", if (service.requiresSecret) "ducklog" else "trakt").apply()
                 calendar(offset, true, false)
             })
-            options.add("更换 Client ID" to ::configureTrakt)
-            if (prefs.contains("traktClientId")) options.add((if (services.traktId == null) "清除 Client ID" else "恢复内置 Client ID 并断开授权") to {
+            if (service.requiresSecret) options.add("更换 Client ID" to ::configureTrakt)
+            if (service.requiresSecret && settings.contains("traktClientId")) options.add((if (services.traktId == null) "清除 Client ID" else "恢复内置 Client ID 并断开授权") to {
                 prefs.edit().remove("traktClientId").remove("traktAccount").remove("traktEncrypted").apply()
                 calendar(offset)
             })
         } else {
             options.add("Bangumi · 本周节目" to ::bangumi)
-            options.add("Trakt · 公共日历" to { calendar(offset, true) })
+            options.add("${service.name} · 公共日历" to { calendar(offset, true) })
         }
         val title = when {
-            mine -> "Trakt · 我的日历"
-            trakt -> "Trakt · 公共日历"
+            mine -> "${service.name} · 我的日历"
+            trakt -> "${service.name} · 公共日历"
             else -> "播出日历 · 服务器剧集"
         }
         panel(title, options, focusIndex = 3)
