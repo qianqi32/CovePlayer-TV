@@ -51,7 +51,7 @@ internal object TvSystemSync {
         rows.filter { it.values[0] !in wanted }.forEach { delete(app, programs, it.id) }
 
         if (resume != null && active(app, account)) {
-            val next = resume.filter { it.positionMs > 0 }.distinctBy { it.id }.take(20)
+            val next = resume.filter { it.positionMs > 0 && (it.durationMs <= 0 || it.positionMs < it.durationMs) }.distinctBy { it.id }.take(20)
             val watchRows = ownerWatchRows(app, account.deviceId)
             val byId = watchRows.groupBy { it.values[0] }
             val nextIds = next.mapTo(hashSetOf()) { scopedId(account, it) }
@@ -70,12 +70,19 @@ internal object TvSystemSync {
             .forEach { delete(app, watch, it.id) }
     }
 
+    fun removeWatch(context: Context, account: Account, media: String) = serial(context) { app ->
+        if (ready(app)) ownerWatchRows(app, account.deviceId).filter { it.values[0] == "${account.deviceId}:$media" }
+            .forEach { delete(app, watch, it.id) }
+    }
+
     private fun scopedId(account: Account, video: Video) = "${account.deviceId}:${video.id}"
 
-    private fun values(app: Context, account: Account, video: Video) = ContentValues().apply {
+    private fun values(app: Context, account: Account, video: Video, resume: Boolean = false) = ContentValues().apply {
         val link = Uri.Builder().scheme("coveplayer").authority("media").appendPath(video.id)
-            .appendQueryParameter("account", account.deviceId).build()
-        put("intent_uri", Intent(Intent.ACTION_VIEW, link).setPackage(app.packageName).toUri(Intent.URI_INTENT_SCHEME))
+            .appendQueryParameter("account", account.deviceId)
+            .apply { if (resume) appendQueryParameter("resume", "1") }.build()
+        put("intent_uri", Intent(Intent.ACTION_VIEW, link).setPackage(app.packageName)
+            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP).toUri(Intent.URI_INTENT_SCHEME))
         put("content_id", scopedId(account, video))
         put("internal_provider_id", account.deviceId)
         put("title", video.title)
@@ -85,17 +92,17 @@ internal object TvSystemSync {
             "Episode" -> TvContract.PreviewPrograms.TYPE_TV_EPISODE
             else -> TvContract.PreviewPrograms.TYPE_TV_SERIES
         })
-        put("poster_art_uri", TvArtworkProvider.artwork(app, account, video.poster))
+        put("poster_art_uri", TvArtworkProvider.artwork(app, account, video.poster.ifBlank { video.background.orEmpty() }))
         put("duration_millis", video.durationMs.coerceIn(0L, Int.MAX_VALUE.toLong()))
     }
 
     private fun updateWatch(app: Context, account: Account, video: Video, existing: List<Row>, engaged: Boolean) {
-        if (video.positionMs <= 0L) {
+        if (video.positionMs <= 0L || video.durationMs > 0 && video.positionMs >= video.durationMs) {
             existing.forEach { delete(app, watch, it.id) }
             return
         }
         val position = video.positionMs.coerceAtMost(Int.MAX_VALUE.toLong())
-        upsert(app, watch, existing, values(app, account, video).apply {
+        upsert(app, watch, existing, values(app, account, video, resume = true).apply {
             put("watch_next_type", 0)
             put("last_playback_position_millis", position)
             val old = existing.firstOrNull()?.values

@@ -125,7 +125,10 @@ class Browser(
     private var refreshDetail = false
     private var busy = false
     private var privacyGeneration = 0
-    private var pendingTvMediaId: String? = null
+    private data class TvEntry(val owner: String, val media: String, val resume: Boolean)
+    private var pendingTv: TvEntry? = null
+    private var openingTv: TvEntry? = null
+    private var playingId: String? = null
     @Volatile private var remoteInput: EditText? = null
     private val browsing = Executors.newFixedThreadPool(if (activity.reducedMemory()) 2 else 3)
     private var navigationId = 0L
@@ -275,7 +278,10 @@ class Browser(
         if (formVisible) serverForm.start()
         if (network.getBoolean("dlnaEnabled", false) && lanHttpEnabled) startDlna()
         library?.server?.let(offline::retryPending)
-        if (refreshDetail) {
+        if (pendingTv != null) {
+            refreshDetail = false
+            openPendingTv()
+        } else if (refreshDetail) {
             refreshDetail = false
             library?.let { browse(it.query, replace = true) }
         }
@@ -283,6 +289,9 @@ class Browser(
 
     fun stop(destroy: Boolean = false) {
         visible = false
+        pendingTv = null
+        openingTv = null
+        playingId = null
         serverForm.stop()
         privacyGeneration++
         if (accounts.unlocked) lockSpace()
@@ -338,9 +347,10 @@ class Browser(
                 busy = false
                 val initial = restoring
                 restoring = false
-                if (playbackError != null && (generation != privacyGeneration)) {
+                if (playbackError != null && (generation != privacyGeneration || pendingTv != null)) {
                     playbackHost.abortPending()
                     render(library, "")
+                    openPendingTv()
                     return@runOnUiThread
                 }
                 result.fold({ value ->
@@ -348,6 +358,7 @@ class Browser(
                     success(value)
                 }, { error ->
                     playbackHost.abortPending()
+                    if (initial) pendingTv = null
                     val reason = if (playbackError == null) null else PlaybackFailure.classify(error).let {
                         if (it == PlaybackFailure.UNKNOWN) PlaybackFailure.NEGOTIATION else it
                     }
@@ -363,6 +374,7 @@ class Browser(
                             "本地视频" to ::localMedia))
                     }
                 })
+                if (pendingTv != null && !busy) openPendingTv()
             }
         }
         if (held != null) transitionJob = job
@@ -516,10 +528,7 @@ class Browser(
         if (next != null && next.resume.isNotEmpty()) next.row = 1
         show(next)
         if (visible) next?.server?.let(offline::retryPending)
-        pendingTvMediaId?.let { id ->
-            pendingTvMediaId = null
-            next?.let { browse(Query("媒体详情", detail = id)) }
-        }
+        openPendingTv()
     }
 
     private fun saved(id: String, candidate: com.coveplayer.core.Account? = null): Library {
@@ -553,20 +562,83 @@ class Browser(
         }
     }
 
-    fun restore() {
+    fun restore(recreated: Boolean) {
         val intent = activity.intent
         val uri = intent.data
-        if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "coveplayer" && uri.host == "media") {
-            val target = uri.pathSegments.singleOrNull()?.takeIf { it.length in 1..256 }
-            val owner = uri.getQueryParameter("account")
-            submit("正在恢复会话…", {
-                val id = accounts.restorable()
-                if (owner == null || owner == id) pendingTvMediaId = target
-                id?.let(::saved)
-            }, success = ::switch)
-        } else if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "content" && intent.type?.startsWith("video/") == true) {
+        if (intent.action == Intent.ACTION_VIEW && uri?.scheme == "content" && intent.type?.startsWith("video/") == true) {
             openFile(uri, false, false)
-        } else submit("正在恢复会话…", { accounts.restorable()?.let(::saved) }, success = ::switch)
+            return
+        }
+        if (!recreated) receiveTvIntent(intent)
+        submit("正在恢复会话…", { accounts.restorable()?.let(::saved) }, success = ::switch)
+    }
+
+    fun receiveTvIntent(intent: Intent) {
+        val uri = intent.data ?: return
+        if (intent.action != Intent.ACTION_VIEW || uri.scheme != "coveplayer" || uri.host != "media") return
+        activity.intent = Intent(Intent.ACTION_MAIN)
+        val id = uri.pathSegments.singleOrNull()?.takeIf { it.length in 1..256 } ?: return
+        val owner = uri.getQueryParameter("account") ?: return
+        val entry = TvEntry(owner, id, uri.getQueryParameter("resume") == "1")
+        if (entry == pendingTv || entry == openingTv && (loading != null || busy || menu?.isShowing == true)) return
+        if (entry.resume && player?.isShowing == true && playingId == id && library?.server?.account?.deviceId == owner) return
+        pendingTv = entry
+        openPendingTv()
+    }
+
+    private fun openPendingTv() {
+        val entry = pendingTv ?: return
+        if (!visible || restoring || busy) return
+        val current = library
+        if (current == null || current.server.account.deviceId != entry.owner ||
+            accounts.restorable() != entry.owner || accounts.hidden(entry.owner)) {
+            pendingTv = null
+            return information("电视桌面", "此卡片所属账号不可用，请检查当前账号和登录状态")
+        }
+        menu?.dismiss()
+        playbackHost.abortPending()
+        player?.let {
+            it.dismiss()
+            return
+        }
+        pendingTv = null
+        openingTv = entry
+        addingServer = false
+        serverForm.stop()
+        if (!entry.resume) {
+            browse(Query("媒体详情", detail = entry.media))
+            return
+        }
+        submit("正在读取最新续播进度…", {
+            val video = current.server.details(entry.media)
+            var listed = false
+            if (video.positionMs > 0 && (video.durationMs <= 0 || video.positionMs < video.durationMs)) {
+                var offset = 0
+                do {
+                    val page = current.server.browse(Query(resume = true, offset = offset), limit = 50)
+                    listed = page.videos.any { it.id == video.id && it.positionMs > 0 }
+                    offset += page.videos.size
+                } while (!listed && page.hasMore && offset < page.total)
+            }
+            video to listed
+        }, playbackError = { reason ->
+            openingTv = null
+            if (reason == PlaybackFailure.MISSING) TvSystemSync.removeWatch(activity, current.server.account, entry.media)
+            choices(reason.hint, listOf("重试" to { pendingTv = entry; openPendingTv() },
+                "查看详情" to { browse(Query("媒体详情", detail = entry.media)) }, "返回" to {}))
+        }) { (video, listed) ->
+            if (!visible || current !== library || entry.owner != accounts.restorable() || accounts.hidden(entry.owner)) return@submit
+            if (current.item?.id != video.id) history.add(current.place())
+            val detail = Library(current.server, current.images, Query(video.title, detail = video.id),
+                com.coveplayer.core.Page(emptyList(), false), video, cache = current.cache)
+            show(detail)
+            if (listed && !video.series) play(detail, video)
+            else {
+                openingTv = null
+                TvSystemSync.removeWatch(activity, current.server.account, entry.media)
+                information("继续观看", "已看完或续播记录已移除，可从详情页重新播放")
+            }
+        }
     }
 
     fun login(address: String, name: String, password: String, alias: String = "") {
@@ -1303,6 +1375,7 @@ class Browser(
                         player = null
                         menu?.dismiss()
                         castController.closed(item, ended, error?.hint, at)
+                        if (pendingTv != null) return@showPlayer openPendingTv()
                         if (visible && error != null && castController.isCurrent(item)) choices("投屏播放失败 · ${error.hint}", listOf(
                             "重试投屏" to { castController.action("AVTransport", "Play", mapOf("Speed" to "1")) },
                             "返回本机媒体" to ::localMedia))
@@ -2051,6 +2124,7 @@ class Browser(
             },
             onClose = { ended, error, position ->
                 player = null
+                if (pendingTv != null) return@showPlayer openPendingTv()
                 if (visible) nextAngle?.let { return@showPlayer it() }
                 menu?.dismiss()
                 if (visible && error != null) choices(error.hint, listOf("重试" to { playLocal(entry, queued, position, folder, resumeBack = false, restore = restore) },
@@ -3707,7 +3781,7 @@ class Browser(
                 }))
             }) { (at, errors) ->
                 if (errors > 0) android.widget.Toast.makeText(activity, "$errors 个服务器无法读取进度", android.widget.Toast.LENGTH_SHORT).show()
-                if (generation == privacyGeneration && visible && library?.server === server) {
+                if (generation == privacyGeneration && visible && pendingTv == null && library?.server === server) {
                     play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle)
                 }
             }
@@ -3724,6 +3798,7 @@ class Browser(
             prefs.getString("dolbyVisionMode", "自动"))
         val transcode = mode != 0 || audio != null || (subtitle != null && subtitle >= 0)
         fun recover(reason: PlaybackFailure, at: Long, failedSource: String?) {
+            openingTv = null
             if (reason == PlaybackFailure.CANCELLED) return
             val media = reason.compatibility || reason == PlaybackFailure.UNKNOWN || reason == PlaybackFailure.PREMATURE
             val options = mutableListOf<Pair<String, () -> Unit>>()
@@ -3860,6 +3935,8 @@ class Browser(
                 } else null
             val currentPage = series?.let { lazy { server.episodePage(it, item) } }
             var playbackStarted = false
+            playingId = item.id
+            openingTv = null
             player = activity.showPlayer(server, stream, playItem, prefs, ::choices, ::information,
                 ::pickSubtitle, ::prompt, hasQueue = queue.isNotEmpty(), remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it },
                 neighbors = if (queued) queueNeighbors(queue.keys.toList(), item.id) else currentPage?.let { episodes ->
@@ -3915,7 +3992,9 @@ class Browser(
                 }, onClose = { ended, error, at ->
                 subtitleResult = null
                 player = null
+                playingId = null
                 menu?.dismiss()
+                if (pendingTv != null) return@showPlayer openPendingTv()
                 if (visible) {
                     when {
                         error != null && (error.compatibility || error == PlaybackFailure.PREMATURE) && !transcode &&

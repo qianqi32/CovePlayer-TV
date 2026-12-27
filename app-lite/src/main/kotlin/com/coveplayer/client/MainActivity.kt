@@ -114,7 +114,7 @@ class MainActivity : Activity() {
             val target = previewVideo
             if (current?.query?.home == true && target != null) browser.select(target)
         }
-        browser.restore()
+        browser.restore(recreated = savedInstanceState != null)
     }
 
     override fun onUserLeaveHint() {
@@ -614,6 +614,11 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         browser.fileResult(requestCode, resultCode, data)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        browser.receiveTvIntent(intent)
     }
 
     override fun onStart() {

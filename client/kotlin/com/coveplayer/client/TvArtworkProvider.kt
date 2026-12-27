@@ -23,11 +23,11 @@ internal class TvArtworkProvider : ContentProvider() {
         private val types = mapOf("image/png" to "png", "image/webp" to "webp", "image/jpeg" to "jpg")
 
         @Suppress("DEPRECATION_ERROR")
-        fun artwork(app: Context, account: Account, source: String): String? {
-            if (source.isBlank()) return null
-            val origin = runCatching { HttpsOrigin(account.address) { lanHttpEnabled } }.getOrNull() ?: return null
-            if (!origin.allowsResource(source)) return null
-            val fallback = source.takeIf { it.startsWith("https://", true) && !origin.sameServer(source) }
+        fun artwork(app: Context, account: Account, source: String): String {
+            val fallback = "android.resource://${app.packageName}/${app.applicationInfo.icon}"
+            if (source.isBlank()) return fallback
+            val origin = runCatching { HttpsOrigin(account.address) { lanHttpEnabled } }.getOrNull() ?: return fallback
+            if (!origin.allowsResource(source)) return fallback
             return try {
                 val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
                 val readers = app.packageManager.queryIntentActivities(home, 0).map { it.activityInfo.packageName }.toSet()
@@ -51,10 +51,22 @@ internal class TvArtworkProvider : ContentProvider() {
                         BitmapFactory.decodeByteArray(bytes, 0, bytes.size, dimensions)
                         val extension = types[dimensions.outMimeType] ?: return fallback
                         if (dimensions.outWidth !in 1..4096 || dimensions.outHeight !in 1..4096) return fallback
-                        val target = directory.resolve("$hash.$extension")
+                        val options = BitmapFactory.Options().apply { inSampleSize = 1 }
+                        while (maxOf(dimensions.outWidth, dimensions.outHeight) / options.inSampleSize > 768) {
+                            options.inSampleSize *= 2
+                        }
+                        val shrink = options.inSampleSize > 1
+                        val target = directory.resolve("$hash." + if (shrink) "jpg" else extension)
                         val temporary = File.createTempFile("art", ".tmp", directory)
                         try {
-                            temporary.writeBytes(bytes)
+                            if (shrink) {
+                                val image = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return fallback
+                                try {
+                                    temporary.outputStream().use {
+                                        if (!image.compress(android.graphics.Bitmap.CompressFormat.JPEG, 88, it)) return fallback
+                                    }
+                                } finally { image.recycle() }
+                            } else temporary.writeBytes(bytes)
                             if (!temporary.renameTo(target)) return fallback
                         } finally { temporary.delete() }
                         target
@@ -67,7 +79,8 @@ internal class TvArtworkProvider : ContentProvider() {
                     size += image.length()
                     if (size > 64L * 1024 * 1024 && image != file) image.delete()
                 }
-                val uri = Uri.parse("content://${app.packageName}.tv-artwork/${file.name}")
+                val uri = Uri.parse("content://${app.packageName}.tv-artwork").buildUpon()
+                    .appendPath(account.deviceId).appendPath(file.name).build()
                 readers.forEach { app.grantUriPermission(it, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION) }
                 uri.toString()
             } catch (_: Exception) {
@@ -77,6 +90,9 @@ internal class TvArtworkProvider : ContentProvider() {
     }
 
     private fun file(uri: Uri): File? {
+        val app = context ?: return null
+        val owner = uri.pathSegments.takeIf { it.size == 2 }?.first() ?: return null
+        if (AccountDatabase.get(app).current() != owner || Accounts(app).hidden(owner)) return null
         val name = uri.lastPathSegment?.takeIf { it.matches(Regex("[a-f0-9]{64}\\.(jpg|jpeg|png|webp)")) } ?: return null
         val root = context?.cacheDir?.resolve("tv-artwork") ?: return null
         val target = root.resolve(name).canonicalFile

@@ -37,7 +37,7 @@ class MainActivity : ComponentActivity(), AggregatePresenter {
             adding = browser.addingServer
             status = message
         }
-        browser.restore()
+        browser.restore(recreated = savedInstanceState != null)
         setContent {
             val input = androidx.compose.ui.platform.LocalInputModeManager.current
             val current = library
@@ -76,6 +76,11 @@ class MainActivity : ComponentActivity(), AggregatePresenter {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         browser.fileResult(requestCode, resultCode, data)
+    }
+
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        browser.receiveTvIntent(intent)
     }
 
     override fun onStart() {
