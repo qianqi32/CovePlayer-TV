@@ -277,6 +277,14 @@ JNIEXPORT void JNICALL JNI(configure)(JNIEnv*, jobject, jlong handle, jfloat spe
     }
 }
 
+JNIEXPORT jboolean JNICALL JNI(processing)(JNIEnv*, jobject, jlong handle, jint mode) {
+    auto& s = *session(handle);
+    const char* filter = "";
+    if (mode == 1) filter = "lavfi=[equalizer=f=1800:t=q:w=0.85:g=4,acompressor=threshold=0.2:ratio=2:attack=8:release=150,alimiter=limit=0.96]";
+    if (mode == 2) filter = "lavfi=[acompressor=threshold=0.063:ratio=5:attack=5:release=220:makeup=2.2,alimiter=limit=0.93]";
+    return s.mpv && mpv_set_property_string(s.mpv, "af", filter) >= 0;
+}
+
 JNIEXPORT jstring JNICALL JNI(videoInfo)(JNIEnv* env, jobject, jlong handle) {
     auto& s = *session(handle);
     std::string codec;

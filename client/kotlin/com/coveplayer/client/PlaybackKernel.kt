@@ -172,6 +172,7 @@ internal abstract class PlaybackKernel(val name: String) {
     open fun setEmbeddedSubtitleDelay(delayMs: Long) = Unit
     open val supportsAudioBoost: Boolean get() = false
     open val audioBoostDb: Int get() = 0
+    open fun processing(mode: String) = Unit
     open fun setAudioBoost(db: Int) = Unit
     open fun setFastSeek(fast: Boolean) = Unit
     var changed: () -> Unit = {}
@@ -445,6 +446,7 @@ internal class KernelSession(
         })
         configure()
         next.setAudioBoost(audioBoostDb)
+        next.processing(settings.getString("audioProcessing", "原始") ?: "原始")
         next.start(lastPosition, requestedPlay && !refreshRate.holding)
         changed()
     }

@@ -10,7 +10,7 @@ import org.json.JSONObject
 
 // 云同步仅使用观影偏好白名单。队列和标记仅在用户明确选择时写入本地文件。
 internal object ProfileBackup {
-    private val flags = setOf("detailWarm", "prefetch", "next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
+    private val flags = setOf("dmScroll", "dmTop", "dmBottom", "dmMerge", "dmLocal", "detailWarm", "prefetch", "next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
         "rememberSearch", "reduceEffects", "kernelFallback", "rememberKernel", "directResume", "simpleHud",
         "hudLogo", "hudServer", "hudClock", "hudNetwork", "hudFollow", "hudHeat", "hudThumbnail", "hudOsd", "confirmExit")
     val numbers = mapOf(
@@ -26,6 +26,7 @@ internal object ProfileBackup {
         "mpvCacheMiB" to listOf(16, 32, 64, 128), "mdkBufferSeconds" to listOf(4, 8, 15, 30),
         "quality" to (0..3).toList(), "dmSize" to listOf(14, 18, 20, 24, 30),
         "dmOpacity" to listOf(30, 50, 70, 85, 100), "dmArea" to listOf(25, 50, 75, 100),
+        "dmMinimum" to listOf(0, 1, 3, 5, 10),
         "dmDuration" to listOf(4000, 6000, 8000, 10000, 12000)
     )
     private val policies = setOf("关闭", "仅显示跳过按钮", "自动跳过")
@@ -42,6 +43,8 @@ internal object ProfileBackup {
         "kernel" to setOf(AUTO, EXO, "MPV", "MDK"),
         "exoSurface" to setOf(SURFACE_VIEW, TEXTURE_VIEW),
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
+        "audioProcessing" to setOf("原始", "人声清晰", "夜间动态压缩"),
+        "dmConversion" to setOf("保留原文", "转简体", "转繁体"),
         "secondarySize" to setOf("小", "标准", "大"),
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),

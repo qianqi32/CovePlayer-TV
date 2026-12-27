@@ -50,6 +50,7 @@ internal object NativeBridge {
     external fun open(useMpv: Boolean, surface: Surface, width: Int, height: Int, source: String,
                       position: Long, play: Boolean, software: Boolean, zeroCopy: Boolean, buffer: Int,
                       configDir: String, cacheDir: String, passthrough: String, shaders: String, options: String): Long
+    external fun processing(handle: Long, mode: Int): Boolean
     external fun videoInfo(handle: Long): String
     external fun close(handle: Long)
     external fun poll(handle: Long, result: LongArray)
@@ -201,6 +202,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                     decoder == "软件优先", zeroCopy, buffer, configDir, cacheDir, codecs, shaders, options)
                 if (handle != 0L) {
                     style(handle)
+                    if (name == "MPV") applyProcessing()
                     if (aDelay != 0L) NativeBridge.setDelay(handle, true, aDelay)
                     if (sDelay != 0L) NativeBridge.setDelay(handle, false, sDelay)
                 }
@@ -344,6 +346,22 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         val owner = generation
         worker.post {
             if (!NativeBridge.seek(handle, position)) main.post { if (owner == generation) failed(PlaybackFailure.UNKNOWN) }
+        }
+    }
+
+    @Volatile private var audioMode = 0
+    override fun processing(mode: String) {
+        if (name != "MPV") return
+        audioMode = when (mode) { "人声清晰" -> 1; "夜间动态压缩" -> 2; else -> 0 }
+        worker.post { if (handle != 0L) applyProcessing() }
+    }
+
+    private fun applyProcessing() {
+        val bypass = passthroughCodecs.isNotEmpty()
+        val ok = NativeBridge.processing(handle, if (bypass) 0 else audioMode)
+        if (!ok || bypass && audioMode != 0) main.post {
+            android.widget.Toast.makeText(view.context, if (ok) "音频直通时已旁路音频处理" else "MPV 无法应用音频滤镜",
+                android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 

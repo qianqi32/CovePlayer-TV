@@ -91,6 +91,7 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
 
     private fun updateAudioProcessing() {
         player.setPlaybackSpeed(if (restrictAudioProcessing) 1f else requestedSpeed)
+        refreshProcessing()
         if (restrictAudioProcessing) {
             runCatching { enhancer?.release() }
             enhancer = null
@@ -314,6 +315,7 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
             override fun onAudioSessionIdChanged(eventTime: AnalyticsListener.EventTime, sessionId: Int) {
                 if (audioSessionId != sessionId) {
                     audioSessionId = sessionId
+                    refreshProcessing()
                     runCatching { enhancer?.release() }
                     enhancer = null
                     applyAudioBoost()
@@ -338,6 +340,36 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
         }
     }
 
+    private var soundMode = "原始"
+    private var dynamics: android.media.audiofx.AudioEffect? = null
+    override fun processing(mode: String) {
+        soundMode = mode
+        refreshProcessing()
+    }
+
+    private fun refreshProcessing() {
+        dynamics?.release()
+        dynamics = null
+        if (soundMode == "原始" || audioSessionId <= 0) return
+        val warning = when {
+            restrictAudioProcessing -> "直通或隧道播放时已旁路音频处理"
+            android.os.Build.VERSION.SDK_INT < 28 -> "音频处理需要 Android 9 或更高版本"
+            else -> try {
+                dynamics = createDynamics(audioSessionId, soundMode == "夜间动态压缩")
+                return
+            } catch (_: RuntimeException) { "设备不支持动态音频处理" }
+        }
+        android.widget.Toast.makeText(view.context, warning, android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private val restoreGain = object : Runnable {
+        override fun run() {
+            if (view.player !== player || audioBoostDb == 0) return
+            if (isPlaying) applyAudioBoost()
+            view.postDelayed(this, 60000L)
+        }
+    }
+
     private fun applyAudioBoost() {
         if (restrictAudioProcessing) return
         if (android.os.Build.VERSION.SDK_INT < 19) return
@@ -352,6 +384,8 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
 
     override fun setAudioBoost(db: Int) {
         audioBoostDb = db.coerceIn(0, 15)
+        view.removeCallbacks(restoreGain)
+        if (audioBoostDb > 0) view.postDelayed(restoreGain, 60000L)
         applyAudioBoost()
     }
 
@@ -617,6 +651,8 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
     }
 
     override fun release() {
+        view.removeCallbacks(restoreGain)
+        dynamics?.release()
         if (android.os.Build.VERSION.SDK_INT >= 23) audioDeviceCallback?.let { audioManager.unregisterAudioDeviceCallback(it) }
         runCatching { enhancer?.release() }
         enhancer = null

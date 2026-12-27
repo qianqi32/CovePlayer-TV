@@ -280,7 +280,18 @@ internal class PlayerSettings(
 
     fun danmakuStyle(defaultReduced: Boolean): List<Pair<String, () -> Unit>> {
         val reduced = prefs.getBoolean("dmReduced", defaultReduced)
-        return listOf(number("字号", "dmSize", 20, " dp"), number("不透明度", "dmOpacity", 85, "%"),
+        fun toggle(title: String, key: String, default: Boolean = true): Pair<String, () -> Unit> {
+            val on = prefs.getBoolean(key, default)
+            return "$title · ${if (on) "开" else "关"}" to {
+                prefs.edit().putBoolean(key, !on).apply()
+                refresh()
+            }
+        }
+        return listOf(toggle("优先同目录 XML（关闭优先在线）", "dmLocal"),
+            number("短视频跳过自动匹配（0 关闭）", "dmMinimum", 0, " 分钟"),
+            toggle("滚动弹幕", "dmScroll"), toggle("顶部弹幕", "dmTop"), toggle("底部弹幕", "dmBottom"),
+            toggle("合并重复弹幕", "dmMerge", false), label("弹幕简繁转换", "dmConversion", "保留原文"),
+            number("字号", "dmSize", 20, " dp"), number("不透明度", "dmOpacity", 85, "%"),
             number("穿屏时间", "dmDuration", 8000, " ms"), number("显示区域", "dmArea", 50, "%"),
             "低负载模式 · ${if (reduced) "开" else "关"}" to {
                 prefs.edit().putBoolean("dmReduced", !reduced).apply()
@@ -288,11 +299,14 @@ internal class PlayerSettings(
             })
     }
 
+    fun processing() = label("音频处理", "audioProcessing", "原始")
+
     fun groups(): List<SettingsGroup> = listOf(
         "音频" to buildList {
             add(language(subtitles = false))
             if (android.os.Build.VERSION.SDK_INT >= 19) add(audioBoost())
             add(audioTunnel())
+            if (android.os.Build.VERSION.SDK_INT >= 28 || "MPV" in kernels) add(processing())
         },
         "画面" to listOf(label("画面比例", "resize", "适应屏幕"), dolbyVisionMode(), prefetch()),
     ) + kernels.map { "$it 高级设置" to advanced(it) }

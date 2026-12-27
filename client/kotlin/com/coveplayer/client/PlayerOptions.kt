@@ -265,6 +265,11 @@ internal class PlayerOptions(
         options.add("画面与显示" to { choices("画面与显示", displayItems) })
 
         val audioItems = mutableListOf<Pair<String, () -> Unit>>()
+        if (player.active.name == "MPV" || player.active.name == EXO && Build.VERSION.SDK_INT >= 28) {
+            audioItems.add(PlayerSettings(player.settings, choices, {
+                player.active.processing(player.settings.getString("audioProcessing", "原始") ?: "原始")
+            }).processing())
+        }
         if (player.active.supportsAudioDelay) {
             audioItems.add("音画同步偏移 · ${player.active.audioDelayMs} ms" to ::adjustAudioDelay)
         }

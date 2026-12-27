@@ -223,8 +223,10 @@ internal class DanmakuView(
 
     init {
         applyStyle()
-        if (enabled && address.isNotEmpty()) match()
+        if (enabled && address.isNotEmpty() && !shortClip()) match()
     }
+
+    private fun shortClip() = video.durationMs in 1 until prefs.getInt("dmMinimum", 0) * 60000L
 
     private fun applyStyle() {
         paint.textSize = resources.displayMetrics.density * prefs.getInt("dmSize", 20)
@@ -325,7 +327,7 @@ internal class DanmakuView(
             } catch (error: Exception) {
                 main.post {
                     if (taskThread !== worker) return@post
-                    status = if (error is ServerError) failureMessage(error) else "弹幕接口请求失败，请检查地址和响应格式"
+                    fallbackXml(if (error is ServerError) failureMessage(error) else "弹幕接口请求失败，请检查地址和响应格式")
                     Toast.makeText(context, status, Toast.LENGTH_SHORT).show()
                 }
             }
@@ -336,7 +338,8 @@ internal class DanmakuView(
 
     fun localFiles(files: List<Pair<String, () -> java.io.InputStream>>) {
         xmlFiles = files
-        if (enabled && files.size == 1 && prefs.getBoolean("dmLocal", true)) loadXml(files.first().second)
+        if (enabled && files.size == 1 && (prefs.getBoolean("dmLocal", true) || address.isEmpty() ||
+            shortClip() || original.isEmpty() && worker?.isAlive != true)) loadXml(files.first().second)
     }
 
     private fun loadXml(open: () -> java.io.InputStream) {
@@ -369,8 +372,14 @@ internal class DanmakuView(
         }.apply { start() }
     }
 
+    private fun fallbackXml(message: String) {
+        status = message
+        if (xmlFiles.size == 1 && !prefs.getBoolean("dmLocal", true)) loadXml(xmlFiles.first().second)
+    }
+
     private fun match() {
         if (prefs.getBoolean("dmLocal", true) && xmlFiles.size == 1) return loadXml(xmlFiles.first().second)
+        if (shortClip()) return
         if (fongmi) return loadFongmi(keyword)
         val saved = prefs.getLong(item, 0)
         val binding = season?.takeIf { prefs.contains(it) } ?: seriesMatch
@@ -382,15 +391,15 @@ internal class DanmakuView(
                 val start = episodes.indexOfFirst { it.id == anchor }
                 val delta = video.episodeNumber - prefs.getInt("$binding-number", 0)
                 val episode = if (start >= 0) episodes.getOrNull(start + delta) else null
-                if (episode != null) loadComments(episode.id) else status = "请手动选择本集"
+                if (episode != null) loadComments(episode.id) else fallbackXml("请手动选择本集")
             }
             else -> request({ it.search(keyword) }) { works ->
                 val exact = works.singleOrNull { it.title.equals(keyword, true) }
-                if (exact == null || video.seasonNumber > 1) status = "请手动匹配作品与季"
+                if (exact == null || video.seasonNumber > 1) fallbackXml("请手动匹配作品与季")
                 else request({ it.episodes(exact.id) }) { episodes ->
                     val result = if (video.seriesId == null) episodes.singleOrNull()
                         else episodes.singleOrNull { it.number > 0 && it.number == video.episodeNumber }
-                    if (result == null) status = "请手动选择本集" else loadComments(result.id)
+                    if (result == null) fallbackXml("请手动选择本集") else loadComments(result.id)
                 }
             }
         }
@@ -426,12 +435,25 @@ internal class DanmakuView(
                 status = "${comments.size} 条 · 已过滤 ${result.size - comments.size} 条"
                 invalidate()
             }
-            if (words.isEmpty() && patterns.isEmpty()) return publish(result)
+            val top = prefs.getBoolean("dmTop", true)
+            val bottom = prefs.getBoolean("dmBottom", true)
+            val scroll = prefs.getBoolean("dmScroll", true)
+            val merge = prefs.getBoolean("dmMerge", false)
+            val conversion = prefs.getString("dmConversion", null)
             filterJob = Thread {
                 val owner = Thread.currentThread()
-                val filtered = result.filterNot { comment ->
+                val convert = chineseConverter(context, conversion)
+                val recent = mutableMapOf<String, Long>()
+                val filtered = result.mapNotNull { comment ->
                     if (owner.isInterrupted) return@Thread
-                    words.any { comment.text.contains(it, ignoreCase = true) } || patterns.any { it.containsMatchIn(comment.text) }
+                    val visible = when (comment.mode) { 4 -> bottom; 5 -> top; else -> scroll }
+                    if (!visible || words.any { comment.text.contains(it, true) } || patterns.any { it.containsMatchIn(comment.text) }) return@mapNotNull null
+                    val text = convert(comment.text)
+                    if (merge) {
+                        if (comment.time - (recent[text] ?: -10000L) < 5000) return@mapNotNull null
+                        recent[text] = comment.time
+                    }
+                    Comment(comment.time, text, comment.mode, comment.color)
                 }
                 main.post { if (filterJob === owner) publish(filtered) }
             }.apply { start() }
@@ -484,7 +506,9 @@ internal class DanmakuView(
 
     fun toggleOption() = if (xmlFiles.isNotEmpty()) ("显示弹幕 · ${if (enabled) "开" else "关"}" to {
         prefs.edit().putBoolean("dmEnabled", !enabled).apply()
-        if (enabled) loadXml(xmlFiles.first().second) else stop()
+        if (enabled) {
+            if (address.isEmpty() || shortClip()) loadXml(xmlFiles.first().second) else match()
+        } else stop()
     }) else if (address.isNotEmpty()) connection.options()[1] else null
 
     fun menu() {
@@ -494,10 +518,6 @@ internal class DanmakuView(
         for ((label, open) in xmlFiles) options.add("同目录弹幕 · $label" to {
             prefs.edit().putBoolean("dmEnabled", true).apply()
             loadXml(open)
-        })
-        if (xmlFiles.isNotEmpty()) options.add("优先同目录 XML · ${if (prefs.getBoolean("dmLocal", true)) "开" else "关"}" to {
-            prefs.edit().putBoolean("dmLocal", !prefs.getBoolean("dmLocal", true)).apply()
-            if (enabled) match()
         })
         if (address.isNotEmpty()) {
             fun search(title: String) {
@@ -514,7 +534,7 @@ internal class DanmakuView(
                 if (enabled) match()
             })
         }
-        options.addAll(PlayerSettings(prefs, choices, ::applyStyle).danmakuStyle(defaultReduced))
+        options.addAll(PlayerSettings(prefs, choices, { applyStyle(); if (original.isNotEmpty()) showComments(original) }).danmakuStyle(defaultReduced))
         options.add("时间偏移 · $delay ms" to {
             choices("弹幕时间偏移", listOf(-5000, -1000, -100, 0, 100, 1000, 5000).map { step ->
                 (if (step == 0) "归零" else "$step ms") to {

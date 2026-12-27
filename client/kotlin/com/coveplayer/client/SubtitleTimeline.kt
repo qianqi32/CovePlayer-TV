@@ -138,7 +138,7 @@ private class AssGuard(private val prefs: SharedPreferences, private val key: St
 
 private class Captions(val lines: List<Caption>, val script: ByteArray?)
 
-private fun parseCaptions(input: InputStream, context: android.content.Context, mode: String?): Captions {
+internal fun chineseConverter(context: android.content.Context, mode: String?): (String) -> String {
     val dictionary = when (mode) {
         "转简体" -> "trad_to_simp"
         "转繁体" -> "simp_to_trad"
@@ -163,6 +163,11 @@ private fun parseCaptions(input: InputStream, context: android.content.Context, 
             }
         }
     }
+    return ::convert
+}
+
+private fun parseCaptions(input: InputStream, context: android.content.Context, mode: String?): Captions {
+    val convert = chineseConverter(context, mode)
     val lines = mutableListOf<Caption>()
     var script: StringBuilder? = null
     val decoded = decodeSubtitleBytes(readSubtitleBytes(input))
