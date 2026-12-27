@@ -155,8 +155,7 @@ internal abstract class PlaybackKernel(val name: String) {
     abstract fun configure(speed: Float, resize: Int, size: Float, margin: Float, color: Int)
     abstract fun tracks(type: Int): List<AudioSubtitleTrack>
     abstract fun select(type: Int, index: Int)
-    open fun secondaryScale(scale: Float) = Unit
-    open fun secondary(index: Int) = Unit
+    open fun secondary(index: Int, show: ((String) -> Unit)? = null) = Unit
     open fun assOverride(mode: String) = Unit
     abstract fun details(): String
     open fun osdInfo(): String = videoTags.joinToString("   ")

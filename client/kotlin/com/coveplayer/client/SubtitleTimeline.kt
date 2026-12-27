@@ -226,12 +226,14 @@ internal class SubtitleTimeline(
     private val translated = mutableMapOf<Int, String>()
     private var bilingual = true
     private var translationStatus = ""
+    var translationProgress: (String) -> Unit = {}
 
     private fun stopTranslation() {
         translation?.cancel()
         translation = null
         translated.clear()
         translationStatus = ""
+        translationProgress("")
         current = ""
         overlay.setCues(emptyList())
     }
@@ -252,6 +254,7 @@ internal class SubtitleTimeline(
                 translation = TranslationJob(overlay.context.applicationContext, profile, lines.map { it.text }, start) { batch, done, error ->
                     translated.putAll(batch)
                     translationStatus = "$done / ${lines.size}"
+                    translationProgress(if (error == null && done < lines.size) translationStatus else "")
                     if (error != null || done == lines.size) {
                         translation = null
                         android.widget.Toast.makeText(overlay.context, error ?: "字幕翻译完成", android.widget.Toast.LENGTH_LONG).show()
@@ -393,14 +396,17 @@ internal class SubtitleTimeline(
                 active.add(if (result == null) line.text else if (bilingual) "${line.text}\n$result" else result)
             }
         }
-        val text = active.asReversed().joinToString("\n")
+        showText(active.asReversed().joinToString("\n"))
+        handler.postDelayed(this, 100)
+    }
+
+    fun showText(text: String) {
         if (text != current) {
             current = text
             overlay.setCues(if (text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(text).apply {
                 if (secondary) setLine(0.07f, Cue.LINE_TYPE_FRACTION).setLineAnchor(Cue.ANCHOR_TYPE_START)
             }.build()))
         }
-        handler.postDelayed(this, 100)
     }
 
     private fun renderFailure(request: Int) {

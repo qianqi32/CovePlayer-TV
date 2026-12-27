@@ -62,6 +62,7 @@ internal object NativeBridge {
     external fun details(handle: Long): String
     external fun setDelay(handle: Long, audio: Boolean, delayMs: Long)
     external fun resize(handle: Long, width: Int, height: Int)
+    external fun secondaryText(handle: Long): ByteArray
     external fun subtitleOption(handle: Long, index: Int, mode: String): Boolean
     external fun select(handle: Long, audio: Boolean, index: Int): Boolean
 }
@@ -210,7 +211,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 main.post {
                     if (owner == generation) {
                         if (opened) {
-                            if (name == "MPV") { assOverride(assMode); secondaryScale(secondarySize) }
+                            if (name == "MPV") assOverride(assMode)
                             poll(true)
                         } else failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
                     }
@@ -225,11 +226,13 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     private fun poll(initial: Boolean) {
         val owner = generation
+        val showSecond = secondaryOutput
         val preferredTracks = if (initial) selectedTracks.toMap() else emptyMap()
         worker.post {
             val result = LongArray(5)
             NativeBridge.poll(handle, result)
             val ready = result[0] == 1L
+            val caption = if (ready && showSecond != null) NativeBridge.secondaryText(handle).toString(Charsets.UTF_8) else ""
             if (ready && (initial || pollCount++ % 5 == 0)) {
                 runtimeDetails = NativeBridge.details(handle)
             }
@@ -255,6 +258,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
             main.post update@{
                 if (owner != generation) return@update
                 val now = SystemClock.elapsedRealtime()
+                if (secondaryOutput === showSecond) showSecond?.invoke(caption)
                 val before = playbackState
                 val hadFrame = lastFrame > 0L
                 when (result[0]) {
@@ -383,13 +387,13 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun tracks(type: Int) = available[type].orEmpty()
 
-    private var secondarySize = 1f
-    override fun secondaryScale(scale: Float) {
+    private var secondaryOutput: ((String) -> Unit)? = null
+    override fun secondary(index: Int, show: ((String) -> Unit)?) {
         if (name != "MPV") return
-        secondarySize = scale
-        updateSubtitle(-1, "scale:$scale")
+        secondaryOutput?.invoke("")
+        secondaryOutput = show
+        updateSubtitle(index, "")
     }
-    override fun secondary(index: Int) = updateSubtitle(index, "")
     override fun assOverride(mode: String) {
         assMode = mode
         updateSubtitle(-1, when (mode) { "仅缩放" -> "scale"; "强制覆盖" -> "force"; "剥离特效" -> "strip"; else -> "no" })
@@ -510,6 +514,8 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     private fun stopSurface(sync: Boolean = false) {
         generation++
+        secondaryOutput?.invoke("")
+        secondaryOutput = null
         activeSurface = null
         runtimeDetails = ""
         pollCount = 0

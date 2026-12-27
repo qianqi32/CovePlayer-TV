@@ -357,6 +357,21 @@ internal fun Activity.showPlayer(
     root.addView(danmaku)
     root.addView(timeline.overlay)
     root.addView(second.overlay, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.TOP))
+    val translationProgress = android.widget.TextView(dialog.context).apply {
+        setTextColor(TvDesign.TEXT)
+        setBackgroundColor(0x99000000.toInt())
+        visibility = android.view.View.GONE
+        setPadding(12, 6, 12, 6)
+    }
+    root.addView(translationProgress, FrameLayout.LayoutParams(-2, -2, android.view.Gravity.TOP or android.view.Gravity.END))
+    val translationLabels = mutableMapOf<SubtitleTimeline, String>()
+    for (track in listOf(timeline, second)) track.translationProgress = { value ->
+        if (value.isEmpty()) translationLabels.remove(track) else translationLabels[track] = value
+        translationProgress.text = translationLabels.map { (source, status) ->
+            (if (source === second) "次字幕翻译 " else "字幕翻译 ") + status
+        }.joinToString("\n")
+        translationProgress.visibility = if (translationLabels.isEmpty()) android.view.View.GONE else android.view.View.VISIBLE
+    }
     lateinit var finishSession: () -> Unit
     var replacement: (() -> Unit)? = null
     fun replaceWith(action: (Long) -> Unit) {

@@ -469,21 +469,38 @@ JNIEXPORT void JNICALL JNI(resize)(JNIEnv*, jobject, jlong handle, jint width, j
     }
 }
 
+JNIEXPORT jbyteArray JNICALL JNI(secondaryText)(JNIEnv* env, jobject, jlong handle) {
+    const auto text = session(handle)->text("secondary-sub-text");
+    auto bytes = env->NewByteArray(text.size());
+    if (bytes && !text.empty()) env->SetByteArrayRegion(bytes, 0, text.size(), reinterpret_cast<const jbyte*>(text.data()));
+    return bytes;
+}
+
 JNIEXPORT jboolean JNICALL JNI(subtitleOption)(JNIEnv* env, jobject, jlong handle, jint index, jstring mode) {
     auto& s = *session(handle);
     if (!s.mpv) return false;
     if (env->GetStringLength(mode)) {
         const char* value = env->GetStringUTFChars(mode, nullptr);
         if (!value) return false;
-        const bool scale = std::string(value).rfind("scale:", 0) == 0;
-        bool ok = scale ? mpv_set_property_string(s.mpv, "secondary-sub-scale", value + 6) >= 0
-                        : mpv_set_property_string(s.mpv, "sub-ass-override", value) >= 0;
+        bool ok = mpv_set_property_string(s.mpv, "sub-ass-override", value) >= 0;
         env->ReleaseStringUTFChars(mode, value);
         return ok;
     }
     if (index >= static_cast<int>(s.subtitleIds.size())) return false;
     auto value = index < 0 ? "no" : std::to_string(s.subtitleIds[index]);
-    return mpv_set_property_string(s.mpv, "secondary-sid", value.c_str()) >= 0;
+    if (mpv_set_property_string(s.mpv, "secondary-sid", value.c_str()) < 0) return false;
+    // 当前 libmpv 不支持单独缩放次字幕。文本由顶部字幕层绘制，位图字幕保留原生渲染。
+    std::string codec;
+    const auto count = s.integer("track-list/count");
+    for (int i = 0; index >= 0 && i < count; ++i) {
+        const auto path = "track-list/" + std::to_string(i) + "/";
+        if (s.text(path + "type") == "sub" && s.integer(path + "id") == s.subtitleIds[index]) {
+            codec = s.text(path + "codec");
+            break;
+        }
+    }
+    const bool bitmap = codec == "hdmv_pgs_subtitle" || codec == "dvd_subtitle" || codec == "dvb_subtitle";
+    return mpv_set_property_string(s.mpv, "secondary-sub-visibility", bitmap ? "yes" : "no") >= 0;
 }
 
 JNIEXPORT jboolean JNICALL JNI(select)(JNIEnv*, jobject, jlong handle, jboolean audio, jint index) {

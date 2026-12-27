@@ -160,7 +160,6 @@ internal class PlayerOptions(
         style(second.overlay)
         val size = sizes.getValue(selection("secondarySize", sizes))
         second.overlay.setFractionalTextSize(size)
-        player.active.secondaryScale(size / 0.0533f)
     }
 
     private fun style(subtitles: androidx.media3.ui.SubtitleView) {
@@ -362,8 +361,8 @@ internal class PlayerOptions(
         if (type == C.TRACK_TYPE_TEXT && player.active.name == "MPV") {
             val mpv = player.active
             options.add("次字幕 · MPV 内置" to {
-                choices("选择次字幕", listOf("关闭" to { mpv.secondary(-1) }) + mpv.tracks(type).mapIndexedNotNull { i, track ->
-                    if (track.selected) null else track.label to { second.clear(); mpv.secondary(i) }
+                choices("选择次字幕", listOf("关闭" to { mpv.secondary(-1); second.clear() }) + mpv.tracks(type).mapIndexedNotNull { i, track ->
+                    if (track.selected) null else track.label to { second.clear(); mpv.secondary(i, second::showText) }
                 })
             })
             options.add("ASS 样式覆盖" to {
