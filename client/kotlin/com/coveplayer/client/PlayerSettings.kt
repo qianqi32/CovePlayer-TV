@@ -123,6 +123,19 @@ internal class PlayerSettings(
         }
     }
 
+    fun refreshPause(): Pair<String, () -> Unit> {
+        val selected = prefs.getInt("refreshPauseMs", 0)
+        fun label(ms: Int) = if (ms == 0) "关闭" else "${ms / 1000.0} 秒"
+        return "切换刷新率时暂停播放 · ${label(selected)}" to {
+            choose("切换刷新率时暂停播放", ProfileBackup.numbers.getValue("refreshPauseMs").map { ms ->
+                (if (ms == selected) "✓  ${label(ms)}" else label(ms)) to {
+                    prefs.edit().putInt("refreshPauseMs", ms).apply()
+                    refresh()
+                }
+            })
+        }
+    }
+
     fun audioBoost(): Pair<String, () -> Unit> {
         val selected = prefs.getInt("audioBoostDb", 0)
         fun labelOf(value: Int) = if (value == 0) "关闭" else "+$value dB"

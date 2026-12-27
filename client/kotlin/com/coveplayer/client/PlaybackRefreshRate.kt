@@ -1,6 +1,7 @@
 package com.coveplayer.client
 
 import android.content.SharedPreferences
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -25,8 +26,10 @@ internal enum class RefreshRateMode(val label: String) {
     }
 }
 
-internal class PlaybackRefreshRate(private val window: Window?, private val mode: RefreshRateMode) :
-    SurfaceHolder.Callback {
+internal class PlaybackRefreshRate(
+    private val window: Window?, private val mode: RefreshRateMode, private val pauseMs: Int,
+    private val protect: (Boolean) -> Unit
+) : SurfaceHolder.Callback, DisplayManager.DisplayListener {
     // 23.976/24、29.97/30 和 59.94/60 是设备模式中常见的等价组合。
     private val frameRateTolerance = 0.08f
     private val handler = Handler(Looper.getMainLooper())
@@ -38,17 +41,48 @@ internal class PlaybackRefreshRate(private val window: Window?, private val mode
     private var surfaceVote: Surface? = null
     private var windowOverride = false
     private var status = "等待片源帧率"
-    private val timeout = Runnable {
+    private val displays = window?.context?.getSystemService(android.content.Context.DISPLAY_SERVICE) as? DisplayManager
+    var pending = false
+        private set
+    var holding = false
+        private set
+    private val resume = Runnable {
+        if (holding) {
+            holding = false
+            protect(false)
+        }
+    }
+    private fun finishRequest() {
+        pending = false
+        handler.removeCallbacks(timeout)
+        displays?.unregisterDisplayListener(this)
+    }
+    override fun onDisplayAdded(id: Int) = Unit
+    override fun onDisplayRemoved(id: Int) {
+        if (view?.display?.displayId == id || view?.display == null) {
+            reset()
+            status = "显示设备已断开"
+        }
+    }
+    override fun onDisplayChanged(id: Int) {
+        if (pending && view?.display?.displayId == id && matched()) {
+            status = "已匹配"
+            finishRequest()
+        }
+    }
+    private val timeout: Runnable = Runnable {
+        finishRequest()
         if (matched()) status = "已匹配"
         else {
             restore()
             status = "系统未切换，已撤销请求"
         }
+        resume.run()
     }
 
     fun bind(surface: SurfaceView?) {
         view?.holder?.removeCallback(this)
-        reset()
+        reset(detach = true)
         frameRate = 0f
         videoHeight = 0
         view = surface
@@ -58,6 +92,9 @@ internal class PlaybackRefreshRate(private val window: Window?, private val mode
     fun update(rate: Float, height: Int) {
         val valid = rate.takeIf { it in 12f..240f } ?: 0f
         if (abs(valid - frameRate) < 0.005f && height == videoHeight) return
+        if (pending || holding) {
+            if (valid == 0f || abs(valid - frameRate) < frameRateTolerance) return
+        }
         frameRate = valid
         videoHeight = height
         request()
@@ -106,10 +143,19 @@ internal class PlaybackRefreshRate(private val window: Window?, private val mode
                 playbackWindow.attributes = playbackWindow.attributes.apply { preferredDisplayModeId = target.modeId }
                 windowOverride = true
             }
+            pending = true
+            displays?.registerDisplayListener(this, handler)
+            val seamless = Build.VERSION.SDK_INT >= 31 && sameResolution(target, current) &&
+                current.alternativeRefreshRates.any { abs(it - target.refreshRate) <= frameRateTolerance }
+            if (pauseMs > 0 && !seamless) {
+                holding = true
+                handler.postDelayed(resume, pauseMs.toLong())
+                protect(true)
+            }
             status = "等待系统切换"
             handler.postDelayed(timeout, 4500)
         } catch (_: RuntimeException) {
-            restore()
+            reset()
             status = "切换请求失败"
         }
     }
@@ -154,19 +200,21 @@ internal class PlaybackRefreshRate(private val window: Window?, private val mode
         windowOverride = false
     }
 
-    private fun reset() {
-        handler.removeCallbacks(timeout)
+    private fun reset(detach: Boolean = false) {
+        finishRequest()
+        handler.removeCallbacks(resume)
+        if (detach) holding = false else resume.run()
         restore()
         requested = null
         status = "等待片源帧率"
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
-        if (!windowOverride) request()
+        if (!windowOverride && !pending && !holding) request()
     }
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
     override fun surfaceDestroyed(holder: SurfaceHolder) {
         // 刷新率切换可能重建 Surface，窗口模式请求应保留到切换完成。
-        if (!windowOverride) reset()
+        if (!windowOverride && !pending && !holding) reset()
     }
 }

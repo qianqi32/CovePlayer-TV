@@ -183,7 +183,13 @@ internal class KernelSession(
     private val memoryKey: String, window: Window?, private val bluRay: BluRayTitle? = null
 ) {
     val surface = FrameLayout(context)
-    private val refreshRate = PlaybackRefreshRate(window, RefreshRateMode.read(settings))
+    private val refreshRate: PlaybackRefreshRate = PlaybackRefreshRate(window, RefreshRateMode.read(settings),
+        settings.getInt("refreshPauseMs", 0)) { hold ->
+        if (!released && !switching && requestedPlay && ::active.isInitialized &&
+            active.playbackState != Player.STATE_ENDED && active.playbackState != Player.STATE_IDLE) {
+            active.setPlaying(!hold)
+        }
+    }
     fun refreshRateDetails() = refreshRate.details()
     private val extension = android.net.Uri.parse(stream.url).lastPathSegment?.substringAfterLast('.')?.lowercase()
     // 原生内核可通过 MediaRelay 读取独立 M2TS。带裁剪或拼接的标题仍需要 Media3 时间线。
@@ -203,7 +209,7 @@ internal class KernelSession(
     fun monitorFrames() {
         if (switching || released || !::active.isInitialized) return
         val exo = active as? ExoKernel ?: return
-        exo.frameFailure(false)?.let { exo.failed(it) }
+        exo.frameFailure(refreshRate.pending || refreshRate.holding)?.let { exo.failed(it) }
     }
     private var switching = false
     private var afterRelease: (() -> Unit)? = null
@@ -249,7 +255,7 @@ internal class KernelSession(
 
     fun play() {
         requestedPlay = true
-        if (!switching) active.setPlaying(true)
+        if (!switching && !refreshRate.holding) active.setPlaying(true) else changed()
     }
 
     fun pause() {
@@ -362,7 +368,7 @@ internal class KernelSession(
         var confirmed = false
         next.changed = changed@{
             if (released || switching || active !== next || failurePending) return@changed
-            if (next.playbackState != Player.STATE_IDLE) requestedPlay = next.playWhenReady
+            if (!refreshRate.holding && next.playbackState != Player.STATE_IDLE) requestedPlay = next.playWhenReady
             refreshRate.update(next.frameRate, next.videoHeight)
             if (next.playbackState == Player.STATE_READY && next.outputReady) {
                 if (!confirmed) {
@@ -428,7 +434,7 @@ internal class KernelSession(
         })
         configure()
         next.setAudioBoost(audioBoostDb)
-        next.start(lastPosition, requestedPlay)
+        next.start(lastPosition, requestedPlay && !refreshRate.holding)
         changed()
     }
 

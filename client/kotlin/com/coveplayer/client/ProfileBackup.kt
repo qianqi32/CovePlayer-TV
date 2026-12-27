@@ -14,6 +14,7 @@ internal object ProfileBackup {
         "rememberSearch", "reduceEffects", "kernelFallback", "rememberKernel", "directResume", "simpleHud",
         "hudLogo", "hudServer", "hudClock", "hudNetwork", "hudFollow", "hudHeat", "hudThumbnail", "hudOsd", "confirmExit")
     val numbers = mapOf(
+        "refreshPauseMs" to listOf(0, 1500, 2500),
         "rangeMiB" to listOf(0, 8, 16, 32, 64, 128),
         "seekForward" to (1..600).toList(), "seekBack" to (1..600).toList(),
         "hudSeconds" to listOf(3, 5, 8, 10, 15, 30),

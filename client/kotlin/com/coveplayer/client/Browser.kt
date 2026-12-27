@@ -3267,6 +3267,7 @@ class Browser(
         playback.add(controls.completion())
         playback.add(controls.resumeBack())
         playback.add(controls.adaptiveFrameRate())
+        if (android.os.Build.VERSION.SDK_INT >= 23) playback.add(controls.refreshPause())
         val backup = mutableListOf<Pair<String, () -> Unit>>("偏好备份与同步" to ::syncPreferences)
         prefs.getString("coveHistory", null)?.let { records ->
             backup.add("原版观看记录" to { coveHistory(current, JSONArray(records)) })
