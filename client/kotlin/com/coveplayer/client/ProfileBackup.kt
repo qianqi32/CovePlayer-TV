@@ -38,7 +38,7 @@ internal object ProfileBackup {
         "cardSize" to setOf("大", "中", "小"),
         "mpvShader" to setOf("关闭", "Anime4K A · 高效", "Anime4K B · 高效", "Anime4K C · 高效",
             "Anime4K A · 画质", "Anime4K B · 画质", "Anime4K C · 画质", "FSR 1.0", "自适应锐化"),
-        "mpvDecoder" to nativeDecoderModes, "mdkDecoder" to nativeDecoderModes,
+        "mpvDecoder" to setOf(MPV_COPY, MPV_ZERO_COPY, "软件优先"), "mdkDecoder" to nativeDecoderModes,
         "kernel" to setOf(AUTO, EXO, "MPV", "MDK"),
         "exoSurface" to setOf(SURFACE_VIEW, TEXTURE_VIEW),
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
@@ -233,6 +233,7 @@ internal object ProfileBackup {
                 value == null -> edit.remove(key)
                 key in flags && value is Boolean -> edit.putBoolean(key, value)
                 value is Int && value in numbers[key].orEmpty() -> edit.putInt(key, value)
+                key == "mpvDecoder" && (value == "自动" || value == "硬件优先") -> edit.putString(key, MPV_COPY)
                 value is String && value in labels[key].orEmpty() -> edit.putString(key, value)
                 key in listOf("audio", "text") && value is String && value.length in 1..64 -> edit.putString(key, value)
                 key == "subtitleFont" && value is String && value.length in 1..100 &&

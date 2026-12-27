@@ -6,11 +6,14 @@ internal typealias SettingsGroup = Pair<String, List<Pair<String, () -> Unit>>>
 
 internal const val TEXTURE_VIEW = "TextureView（黑屏兼容）"
 internal const val SURFACE_VIEW = "SurfaceView（默认）"
+internal const val MPV_COPY = "硬解兼容（推荐）"
+internal const val MPV_ZERO_COPY = "硬解零拷贝"
 internal val nativeDecoderModes = setOf("硬件优先", "软件优先")
 
 internal fun SharedPreferences.nativeDecoder(name: String): String {
     val previous = if (getString("videoDecoder", null) == "软件优先") "软件优先" else "硬件优先"
-    return getString("${name.lowercase()}Decoder", previous) ?: previous
+    val mode = getString("${name.lowercase()}Decoder", previous) ?: previous
+    return if (name == "MPV" && mode in setOf("自动", "硬件优先")) MPV_COPY else mode
 }
 
 internal fun SharedPreferences.jumpSeconds(forward: Boolean) =
@@ -27,7 +30,7 @@ internal class PlayerSettings(
     private val bufferPrefs: SharedPreferences = prefs
 ) {
     private fun label(title: String, key: String, default: String): Pair<String, () -> Unit> {
-        val selected = prefs.getString(key, default)
+        val selected = if (key == "mpvDecoder") prefs.nativeDecoder("MPV") else prefs.getString(key, default)
         return "$title · $selected" to {
             choose(title, ProfileBackup.labels.getValue(key).map { value ->
                 (if (value == selected) "✓  $value" else value) to {
@@ -221,7 +224,7 @@ internal class PlayerSettings(
                 })
             })
         }
-        "MPV" -> listOf(label("ASS 样式覆盖", "assOverride", "原样"), label("视频解码", "mpvDecoder", prefs.nativeDecoder(name)), mpvPassthrough(),
+        "MPV" -> listOf(label("ASS 样式覆盖", "assOverride", "原样"), label("视频解码", "mpvDecoder", MPV_COPY), mpvPassthrough(),
             label("画面增强（SDR）", "mpvShader", "关闭"),
             number("前向缓存上限", "mpvCacheMiB", 32, " MiB"))
         "MDK" -> listOf(label("视频解码", "mdkDecoder", prefs.nativeDecoder(name)),

@@ -31,11 +31,12 @@ internal fun createKernel(context: Context, name: String, stream: Stream, data: 
     val mixedEmulator = android.os.Build.VERSION.SDK_INT == 32 &&
         android.os.Build.SUPPORTED_64_BIT_ABIS.firstOrNull() == "x86_64" &&
         "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS
-    val software = decoderPrefs.nativeDecoder(name) == "软件优先"
+    val decoder = decoderPrefs.nativeDecoder(name)
+    val software = decoder == "软件优先"
     if (name == "MDK" && mixedEmulator && !software) {
         android.widget.Toast.makeText(context, "此模拟器的 MDK 硬解渲染不兼容，本次使用软件解码", android.widget.Toast.LENGTH_LONG).show()
     }
-    return NativeKernel(context, name, stream, data, software || name == "MDK" && mixedEmulator, buffer, passthrough,
+    return NativeKernel(context, name, stream, data, if (name == "MDK" && mixedEmulator) "软件优先" else decoder, buffer, passthrough,
         decoderPrefs.getString("mpvShader", "关闭") ?: "关闭", decoderPrefs.getString("assOverride", "原样") ?: "原样", decoderPrefs.getString("mpvOptions", "").orEmpty())
 }
 
@@ -47,7 +48,7 @@ internal object NativeBridge {
     }
 
     external fun open(useMpv: Boolean, surface: Surface, width: Int, height: Int, source: String,
-                      position: Long, play: Boolean, software: Boolean, buffer: Int,
+                      position: Long, play: Boolean, software: Boolean, zeroCopy: Boolean, buffer: Int,
                       configDir: String, cacheDir: String, passthrough: String, shaders: String, options: String): Long
     external fun videoInfo(handle: Long): String
     external fun close(handle: Long)
@@ -66,7 +67,7 @@ internal object NativeBridge {
 
 @Suppress("DEPRECATION")
 private class NativeKernel(context: Context, name: String, private val stream: Stream,
-                           private val data: DataSource.Factory, private val software: Boolean, private val buffer: Int,
+                           private val data: DataSource.Factory, private val decoder: String, private val buffer: Int,
                            private val passthroughRequested: Boolean, private val shader: String, private var assMode: String, private val options: String) :
     PlaybackKernel(name), SurfaceHolder.Callback {
     override val view = SurfaceView(context)
@@ -186,8 +187,18 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 val (configDir, cacheDir) = if (name == "MPV") prepareMpvDirs(view.context) else "" to ""
                 val file = MediaRelay(data, stream.url)
                 relay = file
-                handle = NativeBridge.open(name == "MPV", surface, width, height, file.url, position, play, software, buffer,
-                    configDir, cacheDir, codecs, if (name == "MPV") shaderPaths() else "", options)
+                val shaders = if (name == "MPV") shaderPaths() else ""
+                val zeroCopy = decoder == MPV_ZERO_COPY && shaders.isEmpty()
+                if (name == "MPV") {
+                    val hwdec = when {
+                        decoder == "软件优先" -> "no"
+                        zeroCopy -> "mediacodec,mediacodec-copy"
+                        else -> "mediacodec-copy"
+                    }
+                    TvDiagnostics.record("MPV · $decoder · hwdec=$hwdec")
+                }
+                handle = NativeBridge.open(name == "MPV", surface, width, height, file.url, position, play,
+                    decoder == "软件优先", zeroCopy, buffer, configDir, cacheDir, codecs, shaders, options)
                 if (handle != 0L) {
                     style(handle)
                     if (aDelay != 0L) NativeBridge.setDelay(handle, true, aDelay)
@@ -390,7 +401,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         appendLine("音频输出   ${audioOutputStatus()}")
         appendLine("隧道播放   关闭")
         if (name == "MDK") appendLine("音频直通   未接入 · 普通解码")
-        appendLine("视频解码偏好   ${if (software) "软件优先" else "硬件优先"}")
+        appendLine("视频解码偏好   $decoder")
         if (runtimeDetails.isNotBlank()) append(runtimeDetails)
         else tracks(C.TRACK_TYPE_AUDIO).find { it.selected }?.let { appendLine("音频   ${it.label}") }
     }

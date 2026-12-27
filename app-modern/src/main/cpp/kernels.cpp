@@ -55,7 +55,7 @@ struct Session {
         return result;
     }
 
-    bool openMpv(const char* url, int width, int height, bool software, long long position, bool play, int cacheMiB,
+    bool openMpv(const char* url, int width, int height, bool software, bool zeroCopy, long long position, bool play, int cacheMiB,
                  const char* configDir, const char* cacheDir, const char* passthrough, const char* shaders, const char* customOptions) {
         const auto cache = std::to_string(cacheMiB) + "MiB";
         mpv = mpv_create();
@@ -66,7 +66,7 @@ struct Session {
         const auto start = std::to_string(position / 1000.0);
         const std::pair<const char*, const char*> options[] = {
             {"vo", "gpu"}, {"gpu-context", "android"}, {"android-surface-size", size.c_str()},
-            {"ao", "audiotrack,opensles"}, {"hwdec", software ? "no" : (*shaders ? "mediacodec-copy" : "mediacodec,mediacodec-copy")},
+            {"ao", "audiotrack,opensles"}, {"hwdec", software ? "no" : (zeroCopy ? "mediacodec,mediacodec-copy" : "mediacodec-copy")},
             {"pause", play ? "no" : "yes"}, {"start", start.c_str()}, {"idle", "yes"},
             {"sub-auto", "no"}, {"audio-file-auto", "no"}, {"load-scripts", "no"},
             {"demuxer-max-bytes", cache.c_str()}, {"demuxer-max-back-bytes", "8MiB"}
@@ -152,7 +152,7 @@ JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
 }
 
 JNIEXPORT jlong JNICALL JNI(open)(JNIEnv* env, jobject, jboolean useMpv, jobject surface,
-        jint width, jint height, jstring source, jlong position, jboolean play, jboolean software, jint buffer,
+        jint width, jint height, jstring source, jlong position, jboolean play, jboolean software, jboolean zeroCopy, jint buffer,
         jstring configDir, jstring cacheDir, jstring passthroughCodecs, jstring shaderPaths, jstring options) {
     auto s = std::make_unique<Session>();
     s->surface = env->NewGlobalRef(surface);
@@ -165,7 +165,7 @@ JNIEXPORT jlong JNICALL JNI(open)(JNIEnv* env, jobject, jboolean useMpv, jobject
     if (useMpv) {
         const char* shaders = env->GetStringUTFChars(shaderPaths, nullptr);
         const char* extra = env->GetStringUTFChars(options, nullptr);
-        ok = extra && shaders && s->openMpv(url, width, height, software, position, play, buffer, cfg, cache, passthrough, shaders, extra);
+        ok = extra && shaders && s->openMpv(url, width, height, software, zeroCopy, position, play, buffer, cfg, cache, passthrough, shaders, extra);
         if (extra) env->ReleaseStringUTFChars(options, extra);
         if (shaders) env->ReleaseStringUTFChars(shaderPaths, shaders);
     } else {
