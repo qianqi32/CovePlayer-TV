@@ -155,6 +155,7 @@ internal abstract class PlaybackKernel(val name: String) {
     abstract fun configure(speed: Float, resize: Int, size: Float, margin: Float, color: Int)
     abstract fun tracks(type: Int): List<AudioSubtitleTrack>
     abstract fun select(type: Int, index: Int)
+    open fun secondaryScale(scale: Float) = Unit
     open fun secondary(index: Int) = Unit
     open fun assOverride(mode: String) = Unit
     abstract fun details(): String
@@ -382,7 +383,7 @@ internal class KernelSession(
                     if (recoveryAttempts > 0) TvDiagnostics.record("恢复就绪 $name · 第 $recoveryAttempts 次")
                 }
                 lastPosition = next.currentPosition
-                if (rememberOnReady && settings.getBoolean("rememberKernel", false)) {
+                if (!privatePlayback && rememberOnReady && settings.getBoolean("rememberKernel", false)) {
                     prefs.edit().putString(memoryKey, name).apply()
                 }
                 rememberOnReady = false

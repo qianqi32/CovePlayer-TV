@@ -263,7 +263,7 @@ internal class PlayerSettings(
                 }
             })
         }
-        return listOf(label("字号", "size", "标准"), label("颜色", "color", "白色"),
+        return listOf(label("字号", "size", "标准"), label("次字幕字号", "secondarySize", "标准"), label("颜色", "color", "白色"),
             label("位置", "position", "底部"), fontChoice)
     }
 

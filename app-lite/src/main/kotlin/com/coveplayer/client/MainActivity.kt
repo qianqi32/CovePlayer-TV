@@ -465,7 +465,7 @@ class MainActivity : Activity() {
             }, { video ->
                 if (episodes) browser.playDetail(library, video, null)
                 else browser.openPoster(library, video, query.home && homeSectionKey == Section.Resume.name)
-            }, { browser.showPosterActions(library, it) })
+            }, { if (episodes) browser.episodeVersions(library, it) else browser.showPosterActions(library, it) })
             shelf.scrollToPosition(index)
             if (restore && videos.isNotEmpty()) {
                 val request = shelfRequest

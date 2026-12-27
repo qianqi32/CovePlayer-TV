@@ -123,6 +123,7 @@ internal fun Activity.showPlayer(
     bluRay: BluRayTitle? = null,
     changeAngle: ((Int, Long) -> Unit)? = null,
     discTitles: Boolean = false,
+    primarySubtitle: Int? = null, secondarySubtitle: Int? = null,
     onStarted: (() -> Unit)? = null,
     explicitKernel: String? = null,
     prepareNext: (() -> java.util.concurrent.Future<*>)? = null,
@@ -223,6 +224,7 @@ internal fun Activity.showPlayer(
     val simklWork by lazy { video.seriesId?.let { server?.details(it) } ?: video }
     var simklAction = ""
     fun report(event: Event) {
+        if (privatePlayback) return
         val position = player.currentPosition
         val duration = video.durationMs.takeIf { stream.strm && it > 0 }
             ?: player.duration.takeIf { it > 0 } ?: video.durationMs
@@ -244,6 +246,7 @@ internal fun Activity.showPlayer(
         if (syncCompleted && video.seriesId != null && video.seasonNumber > 0 && video.episodeNumber > 0 && prefs.contains("bgmAccess")) {
             val subject = prefs.getInt("bgmSeason-${video.seriesId}-${video.seasonNumber}", 0)
             if (subject > 0) BangumiSync.queue.execute {
+                if (privatePlayback) return@execute
                 try {
                     BangumiSync.mark(prefs, server.account.deviceId, subject, video.episodeNumber)
                 } catch (error: Exception) {
@@ -257,6 +260,7 @@ internal fun Activity.showPlayer(
             if (event == Event.STOP || action != simklAction) {
                 simklAction = action
                 MediaServices.sync.execute {
+                    if (privatePlayback) return@execute
                     try {
                         val auth = MediaServices.credentials(prefs, "SIMKL")
                         MediaServices.report(auth, simklWork, video, action, reportedPosition * 100.0 / duration)
@@ -271,6 +275,7 @@ internal fun Activity.showPlayer(
                 video.copy(positionMs = if (completed) 0 else reportedPosition, durationMs = duration))
         }
         requests.execute {
+            if (privatePlayback) return@execute
             val database = PlaybackDatabase.get(app)
             fun storageFailure(error: Exception) {
                 if (storageWarned) return
@@ -313,7 +318,9 @@ internal fun Activity.showPlayer(
     }
     val timeline = SubtitleTimeline(player, androidx.media3.ui.SubtitleView(dialog.context), choices,
         { title, accept -> prompt(title, false, accept) }, information)
-    val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline, prefetch,
+    val second = SubtitleTimeline(player, androidx.media3.ui.SubtitleView(dialog.context), choices,
+        { title, accept -> prompt(title, false, accept) }, information, secondary = true)
+    val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline, second, prefetch,
         bluRay, changeAngle)
     prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
     player.configure = options::applyPreferences
@@ -349,6 +356,7 @@ internal fun Activity.showPlayer(
     registerXml?.invoke { if (!released) danmaku.localFiles(it) }
     root.addView(danmaku)
     root.addView(timeline.overlay)
+    root.addView(second.overlay, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.TOP))
     lateinit var finishSession: () -> Unit
     var replacement: (() -> Unit)? = null
     fun replaceWith(action: (Long) -> Unit) {
@@ -358,7 +366,7 @@ internal fun Activity.showPlayer(
             finishSession()
         }
     }
-    fun subtitleSearch(service: String, text: String) {
+    fun subtitleSearch(service: String, text: String, destination: SubtitleTimeline) {
         fun <T> read(action: () -> T, display: (T) -> Unit) {
             Thread {
                 val result = runCatching(action)
@@ -378,7 +386,7 @@ internal fun Activity.showPlayer(
                             file to {
                                 read({ MediaServices.subtitle(url, file) }) { entries ->
                                     val actions = entries.mapIndexed { index, (name, bytes) ->
-                                        name to { timeline.load(tag = "$service-$id-$index") { bytes.inputStream() } }
+                                        name to { destination.load(tag = "$service-$id-$index") { bytes.inputStream() } }
                                     }
                                     if (actions.size == 1) actions.first().second() else choices("选择包内字幕", actions)
                                 }
@@ -389,35 +397,40 @@ internal fun Activity.showPlayer(
             })
         }
     }
-    fun trackChoices(name: String, remote: Boolean = false): List<Pair<String, () -> Unit>> = when (name) {
+    fun loadServerSubtitle(sub: com.coveplayer.core.ExternalSubtitle, destination: SubtitleTimeline) {
+        val tag = "server-${sub.index}"
+        val subOrigin = server?.origin ?: com.coveplayer.core.HttpsOrigin(sub.url)
+        val client = subOrigin.resourceClient(stream.headers)
+        val language = sub.language?.takeUnless { it.isBlank() || it == "und" }
+        if (destination === timeline && !privatePlayback && language != null) prefs.edit().remove("disabled").putString("text", language).apply()
+        destination.load(tag = tag) {
+            @Suppress("DEPRECATION_ERROR")
+            val req = okhttp3.Request.Builder().url(sub.url).build()
+            client.newCall(req).execute().use { response ->
+                @Suppress("DEPRECATION_ERROR")
+                if (!response.isSuccessful) throw ServerError("下载字幕失败（HTTP ${response.code()}）")
+                @Suppress("DEPRECATION_ERROR")
+                val body = response.body() ?: throw ServerError("字幕内容为空")
+                java.io.ByteArrayInputStream(readSubtitleBytes(body.byteStream()))
+            }
+        }
+    }
+    fun trackChoices(name: String, remote: Boolean = false, destination: SubtitleTimeline = timeline): List<Pair<String, () -> Unit>> = when (name) {
             "音轨" -> options.tracks(C.TRACK_TYPE_AUDIO)
             "字幕" -> {
-                val embedded = options.tracks(C.TRACK_TYPE_TEXT)
+                val secondary = destination === second
+                val embedded = if (secondary) emptyList() else options.tracks(C.TRACK_TYPE_TEXT)
                 val serverSubs = stream.externalSubtitles.map { sub ->
                     val tag = "server-${sub.index}"
-                    val mark = if (timeline.activeTag == tag) "✓  " else ""
+                    val mark = if (destination.activeTag == tag) "✓  " else ""
                     "${mark}服务器外挂 · ${sub.label}" to {
-                        val subOrigin = server?.origin ?: com.coveplayer.core.HttpsOrigin(sub.url)
-                        val client = subOrigin.resourceClient(stream.headers)
-                        val language = sub.language?.takeUnless { it.isBlank() || it == "und" }
-                        if (language != null) prefs.edit().remove("disabled").putString("text", language).apply()
-                        timeline.load(tag = tag) {
-                            @Suppress("DEPRECATION_ERROR")
-                            val req = okhttp3.Request.Builder().url(sub.url).build()
-                            client.newCall(req).execute().use { response ->
-                                @Suppress("DEPRECATION_ERROR")
-                                if (!response.isSuccessful) throw ServerError("下载字幕失败（HTTP ${response.code()}）")
-                                @Suppress("DEPRECATION_ERROR")
-                                val body = response.body() ?: throw ServerError("字幕内容为空")
-                                java.io.ByteArrayInputStream(readSubtitleBytes(body.byteStream()))
-                            }
-                        }
+                        loadServerSubtitle(sub, destination)
                     }
                 }
                 val localSubs = sidecarSubtitles().map { (label, opener) ->
                     val tag = "local-$label"
-                    val mark = if (timeline.activeTag == tag) "✓  " else ""
-                    "${mark}同目录 · $label" to { timeline.load(tag = tag, open = opener) }
+                    val mark = if (destination.activeTag == tag) "✓  " else ""
+                    "${mark}同目录 · $label" to { destination.load(tag = tag, open = opener) }
                 }
                 val onlineSearch = if (!remote && server != null) listOf("在线搜索字幕" to {
                     prompt("字幕语言代码（如 zh、zh-CN、en）", false) { language ->
@@ -457,16 +470,19 @@ internal fun Activity.showPlayer(
                 }) else emptyList()
                 val providers = listOf("ASSRT", "OpenSubtitles").filter { MediaServices.configured(prefs, it) }.map { service ->
                     "搜索 $service" to {
-                        choices(service, listOf(video.title to { subtitleSearch(service, video.title) }, "输入关键词" to {
-                            prompt("搜索 $service", false) { subtitleSearch(service, it) }
+                        choices(service, listOf(video.title to { subtitleSearch(service, video.title, destination) }, "输入关键词" to {
+                            prompt("搜索 $service", false) { subtitleSearch(service, it, destination) }
                         }))
                     }
                 }
                 val embeddedDelay = if (player.active.supportsEmbeddedSubtitleDelay && timeline.actions().isEmpty()) {
                     listOf("内置字幕偏移 · ${player.active.embeddedSubtitleDelayMs} ms" to options::adjustEmbeddedSubtitleDelay)
                 } else emptyList()
-                if (remote) serverSubs + localSubs + embedded + listOf("卸载外挂字幕" to timeline::clear)
-                else timeline.actions() + embeddedDelay + onlineSearch + providers + listOf("加载外挂字幕" to {
+                if (secondary) listOf("关闭次字幕" to { second.clear(); player.active.secondary(-1) }) +
+                    second.actions() + providers + serverSubs + localSubs
+                else if (remote) serverSubs + localSubs + embedded + listOf("卸载外挂字幕" to timeline::clear)
+                else listOf("次字幕 · 外挂与在线" to { choices("顶部次字幕", trackChoices("字幕", destination = second)) }) +
+                    timeline.actions() + embeddedDelay + onlineSearch + providers + listOf("加载外挂字幕" to {
                     val resume = player.playWhenReady
                     player.pause()
                     pickSubtitle { uri ->
@@ -535,7 +551,9 @@ internal fun Activity.showPlayer(
         val tracks = trackChoices(name)
         panel(name, tracks, ::replaceWith)
     }
-    val controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel)
+    val controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel) {
+        if (!released && player.playbackState == Player.STATE_ENDED) player.changed()
+    }
     val neighborRead = neighbors?.invoke { before, after ->
         if (!released) controls.adjacent(before, after)
     }
@@ -545,7 +563,7 @@ internal fun Activity.showPlayer(
             sampleProgress()
             player.monitorFrames()
             if (!player.isPlaying) return
-            options.updateMarkedSection(controls.updateSkip)
+            options.updateMarkedSection(controls.updateSkip, controls.skip)
             handler.postDelayed(this, 500)
         }
     }
@@ -580,6 +598,7 @@ internal fun Activity.showPlayer(
         neighborRead?.cancel(true)
         segmentReader?.interrupt()
         timeline.release()
+        second.release()
         danmaku.stop()
         handler.removeCallbacks(tick)
         handler.removeCallbacks(skip)
@@ -628,7 +647,7 @@ internal fun Activity.showPlayer(
             requested = player.playWhenReady
             if (started) report(Event.PROGRESS)
         }
-        if (player.playbackState == Player.STATE_ENDED) {
+        if (player.playbackState == Player.STATE_ENDED && !controls.pendingUndo()) {
             val premature = stream.strm && stream.method != "Transcode" && video.durationMs > 0 &&
                 video.durationMs - player.currentPosition > maxOf(10_000L, video.durationMs / 20)
             if (!started || premature) {
@@ -654,6 +673,14 @@ internal fun Activity.showPlayer(
         dialog.dismiss()
     }
     player.start(explicitKernel)
+    if (stream.method != "Transcode" && primarySubtitle != null) {
+        stream.externalSubtitles.find { it.index == primarySubtitle }?.let { loadServerSubtitle(it, timeline) }
+    }
+    if (secondarySubtitle != null && secondarySubtitle >= 0) {
+        val sub = stream.externalSubtitles.find { it.index == secondarySubtitle }
+        if (sub == null) information("次字幕", "服务器未提供该字幕的文本地址")
+        else loadServerSubtitle(sub, second)
+    }
     controls.updateBuffering(player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
     dialog.show()
     remoteControl(RemotePlayback({

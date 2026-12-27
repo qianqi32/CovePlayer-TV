@@ -42,6 +42,7 @@ internal object ProfileBackup {
         "kernel" to setOf(AUTO, EXO, "MPV", "MDK"),
         "exoSurface" to setOf(SURFACE_VIEW, TEXTURE_VIEW),
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
+        "secondarySize" to setOf("小", "标准", "大"),
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),
         "homeType" to setOf("Movie,Series", "Movie,Series,Episode", "Movie", "Series", "Episode"),

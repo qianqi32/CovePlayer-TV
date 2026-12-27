@@ -2088,7 +2088,7 @@ class Browser(
         if (!visible) return
         if (entry.iso) return openIso(entry, restore)
         val startAt = if (resumeBack && at > 0L) resumePosition(at) else at
-        local.save("history", (listOf(entry) + local.list("history")).take(100))
+        if (!privatePlayback) local.save("history", (listOf(entry) + local.list("history")).take(100))
         submit("正在打开视频…", {
             val (stream, smb) = local.stream(entry, startAt)
             Triple(stream, smb, local.bluRayTitle(entry))
@@ -2977,9 +2977,107 @@ class Browser(
         })
     }
 
-    fun playDetail(current: Library, video: Video, source: String?) {
-        if (video.id == current.item?.id) play(current, video, source)
-        else episode(current, video.id)
+    private val textCodecs = setOf("srt", "subrip", "vtt", "webvtt", "ass", "ssa")
+
+    internal fun remembered(video: Video) = prefs.choice(video)
+
+    internal fun configureTracks(video: Video, choice: PlaybackChoice, update: (PlaybackChoice) -> Unit) {
+        val version = video.sources.find { it.id == choice.source } ?: video.sources.firstOrNull()
+            ?: return information("音轨与字幕", "没有可用的媒体版本")
+        fun select(title: String, tracks: List<com.coveplayer.core.Track>, selected: Int?, set: (Int?) -> PlaybackChoice) {
+            val rows = listOf(null to "默认") + (if (title == "音轨") emptyList() else listOf(-1 to "关闭")) +
+                tracks.map { it.index to it.label }
+            choices(title, rows.map { (index, label) ->
+                (if (index == selected) "✓  $label" else label) to {
+                    val next = set(index).copy(source = version.id)
+                    update(next)
+                    configureTracks(video, next, update)
+                }
+            })
+        }
+        choices("音轨与字幕 · ${version.name}", listOf(
+            "音轨" to { select("音轨", version.audio, choice.audio) { choice.copy(audio = it) } },
+            "主字幕" to { select("主字幕", version.subtitles, choice.subtitle) { choice.copy(subtitle = it) } },
+            "次字幕" to { select("次字幕", version.subtitles.filter { it.codec.lowercase() in textCodecs && it.index != choice.subtitle }, choice.secondary) {
+                choice.copy(secondary = it)
+            } }
+        ))
+    }
+
+    internal fun playDetail(current: Library, video: Video, source: String?, audio: Int? = null,
+                            subtitle: Int? = null, secondarySubtitle: Int? = null) {
+        val explicit = source?.let { PlaybackChoice(it, audio, subtitle, secondarySubtitle) }
+        if (video.id == current.item?.id) {
+            val choice = explicit ?: remembered(video)
+            if (explicit != null) prefs.saveChoice(video, explicit)
+            play(current, video, choice.source, audio = choice.audio, subtitle = choice.subtitle, secondary = choice.secondary)
+        } else episode(current, video.id, selection = explicit)
+    }
+
+    internal fun resources(current: Library, video: Video): List<DetailSource> {
+        val account = current.server.account
+        val local = video.sources.map { DetailSource(account.deviceId, account.displayName, video, it) }
+        val others = matchingSources(current, video).flatMap { (card, result) ->
+            if (!accounts.allowed(card.id)) emptyList() else result.getOrNull().orEmpty().flatMap { match ->
+                match.sources.map { DetailSource(card.id, card.serverName.ifBlank { card.label }, match, it) }
+            }
+        }
+        return (local + others).sortedWith(compareByDescending<DetailSource> {
+            when (it.version.resolution) { "8K" -> 8000; "4K" -> 4000; else -> it.version.resolution.removeSuffix("P").toIntOrNull() ?: 0 }
+        }.thenByDescending { it.version.bitrate })
+    }
+
+    internal fun launchResource(current: Library, video: Video, resource: DetailSource) {
+        if (!accounts.allowed(resource.account)) return
+        if (resource.account == current.server.account.deviceId) return playDetail(current, video, resource.version.id)
+        submit("正在切换片源…", { openLibrary(activity, accounts.get(resource.account).server(), home(resource.account)) }) { target ->
+            if (!accounts.allowed(resource.account) || library?.server !== current.server) target.cache.close()
+            else commitSource(target, false) { episode(target, resource.video.id, resumeAt = video.positionMs, version = resource.version.id) }
+        }
+    }
+
+    internal fun filterResources(rows: List<DetailSource>, choose: (DetailSource) -> Unit) {
+        val filters = linkedMapOf<String, (com.coveplayer.core.Version) -> Boolean>()
+        for (name in listOf("4K", "1080P")) filters[name] = { it.resolution == name }
+        for (name in listOf("DV", "HDR", "SDR")) filters[name] = { it.range == name }
+        filters["高帧率"] = { it.fps >= 48 }
+        for (lang in rows.flatMap { it.version.audio }.map { it.language }.filter(String::isNotBlank).distinct())
+            filters["音轨 · $lang"] = { v -> v.audio.any { it.language == lang } }
+        for (lang in rows.flatMap { it.version.subtitles }.map { it.language }.filter(String::isNotBlank).distinct())
+            filters["字幕 · $lang"] = { v -> v.subtitles.any { it.language == lang } }
+        val active = mutableSetOf<String>()
+        fun menu() {
+            val matches = rows.filter { row -> active.all { filters.getValue(it)(row.version) } }
+            choices("筛选全部资源 · ${matches.size}", matches.map { row ->
+                "${row.server} · ${row.summary} · ${row.version.name}" to { choose(row) }
+            } + filters.keys.map { key -> (if (key in active) "✓  $key" else key) to {
+                if (!active.add(key)) active.remove(key)
+                menu()
+            } })
+        }
+        menu()
+    }
+
+    internal fun episodeVersions(current: Library, video: Video) {
+        readMedia("正在读取版本…", { current.cache.Read().details(video.id) }) { target ->
+            var selected = remembered(target)
+            fun menu() {
+                choices("选择版本 · ${target.title}", listOf(
+                    "播放" to { playDetail(current, target, selected.source, selected.audio, selected.subtitle, selected.secondary) },
+                    "音轨与字幕" to { configureTracks(target, selected) { selected = it; prefs.saveChoice(target, it) } },
+                    "筛选全部资源" to { submit("正在匹配…", { resources(current, target) }) { rows ->
+                        filterResources(rows) { launchResource(current, target, it) }
+                    } }
+                ) + target.sources.map { v ->
+                    (if (selected.source == v.id) "✓  " else "") + v.name + " · " + v.format to {
+                        selected = PlaybackChoice(v.id)
+                        prefs.saveChoice(target, selected)
+                        menu()
+                    }
+                })
+            }
+            menu()
+        }
     }
 
     fun toggleFavorite(current: Library, item: Video) {
@@ -3037,7 +3135,16 @@ class Browser(
                     }
                 }.orEmpty()
             }
-        }.map { (card, future) -> card to runCatching { future.get() } }
+        }.let { jobs ->
+            try {
+                jobs.map { (card, future) ->
+                    card to try { Result.success(future.get()) }
+                    catch (e: java.util.concurrent.ExecutionException) { Result.failure(e) }
+                }
+            } finally {
+                jobs.forEach { it.second.cancel(true) }
+            }
+        }
     }
 
     private fun sourceError(error: Throwable?, fallback: String): String {
@@ -3286,7 +3393,7 @@ class Browser(
                 reload()
             }
         }
-        val account = listOf("隐藏空间" to { privateSpace() }, "管理服务器与账号" to ::manageAccounts, "手机扫码配置" to ::phoneSetup,
+        val account = listOf(privacyOption(::reload), "隐藏空间" to { privateSpace() }, "管理服务器与账号" to ::manageAccounts, "手机扫码配置" to ::phoneSetup,
             "切换线路" to { routes(current) }, "退出当前账号" to { logout(current.server) })
         val home = mutableListOf<Pair<String, () -> Unit>>("推荐来源 · ${home(current.server.account.deviceId).title}" to {
             choices("推荐来源", homeTypes.map { (type, label) ->
@@ -3317,6 +3424,7 @@ class Browser(
             playback.add(toggle("失败时自动切换内核", "kernelFallback", true))
             playback.add(toggle("按影片记住内核", "rememberKernel"))
         }
+        playback.add(privacyOption(::reload))
         playback.addAll(listOf("默认画质 · ${qualities[quality]}" to {
             pickQuality(quality) {
                 prefs.edit().putInt("quality", it).apply()
@@ -3584,11 +3692,12 @@ class Browser(
             if (!item.series) {
                 val seconds = item.positionMs / 1000
                 val label = if (seconds > 0) "续播 · %d:%02d".format(seconds / 60, seconds % 60) else "播放"
-                options.add(label to { play(current, item) })
+                options.add(label to { playDetail(current, item, null) })
+                options.add("音轨与字幕" to { episodeVersions(current, item) })
                 if (item.sources.size > 1) options.add("选择版本" to {
                     choices(item.title, item.sources.map { source ->
                         val label = if (source.format.isNotBlank()) "${source.name} · ${source.format}" else source.name
-                        label to { play(current, item, source.id) }
+                        label to { playDetail(current, item, source.id) }
                     })
                 })
             }
@@ -3596,6 +3705,7 @@ class Browser(
             if (item.series && current.videos.isNotEmpty()) {
                 val next = current.videos.firstOrNull { it.positionMs > 0 }
                     ?: current.videos.firstOrNull { !it.played } ?: current.videos.first()
+                options.add("选择版本" to { episodeVersions(current, current.videos.getOrNull(current.focus) ?: next) })
                 options.add("播放 / 续播" to {
                     readMedia("正在读取续播记录…", {
                         current.cache.Read().browse(Query(resume = true)).videos.firstOrNull { it.seriesId == item.id } ?: next
@@ -3742,13 +3852,16 @@ class Browser(
         }
     }
 
-    private fun episode(current: Library, id: String, queued: Boolean = false, resumeAt: Long? = null, version: String? = null) {
+    private fun episode(current: Library, id: String, queued: Boolean = false, resumeAt: Long? = null, version: String? = null, selection: PlaybackChoice? = null) {
         readMedia("正在读取媒体…", { atStage("读取媒体详情") { current.cache.Read().details(id) } }) { next ->
             if (!visible) return@readMedia
             if (current.item == null || current.item.series || current.query.seriesId != null) history.add(current.place())
             show(Library(current.server, current.images, Query(next.title, detail = id),
                 com.coveplayer.core.Page(emptyList(), false), next, cache = current.cache))
-            play(library!!, next, source = version, position = resumeAt ?: next.positionMs, queued = queued, resumeBack = resumeAt == null)
+            val choice = selection ?: version?.let { PlaybackChoice(it) } ?: remembered(next)
+            if (selection != null || version != null) prefs.saveChoice(next, choice)
+            play(library!!, next, choice.source, resumeAt ?: next.positionMs, audio = choice.audio, subtitle = choice.subtitle,
+                queued = queued, resumeBack = resumeAt == null, secondary = choice.secondary)
         }
     }
 
@@ -3756,7 +3869,7 @@ class Browser(
                      position: Long = item.positionMs, mode: Int = quality,
                      audio: Int? = null, subtitle: Int? = null, queued: Boolean = false,
                      resumeBack: Boolean = true, discTitle: String? = null, explicitKernel: String? = null,
-                     retryBaseLayer: Boolean = false) {
+                     retryBaseLayer: Boolean = false, secondary: Int? = null) {
         val server = current.server
         detailWarm?.cancel(true)
         val generation = privacyGeneration
@@ -3764,7 +3877,7 @@ class Browser(
         if (order == "每次询问" && source == null && item.sources.size > 1) {
             return panel("选择播放版本", item.sources.map { version ->
                 "${version.name} · ${version.format}" to {
-                    play(current, item, version.id, position, mode, audio, subtitle, queued, resumeBack, discTitle)
+                    play(current, item, version.id, position, mode, audio, subtitle, queued, resumeBack, discTitle, secondary = secondary)
                 }
             }, back = playbackHost::abortPending)
         }
@@ -3778,12 +3891,12 @@ class Browser(
                 at to results.count { it.second.isFailure }
             }, recover = { message ->
                 choices(message, listOf("使用当前服务器进度" to {
-                    play(current, item, source, resumePosition(position), mode, audio, subtitle, queued, false, discTitle)
+                    play(current, item, source, resumePosition(position), mode, audio, subtitle, queued, false, discTitle, secondary = secondary)
                 }))
             }) { (at, errors) ->
                 if (errors > 0) android.widget.Toast.makeText(activity, "$errors 个服务器无法读取进度", android.widget.Toast.LENGTH_SHORT).show()
                 if (generation == privacyGeneration && visible && pendingTv == null && library?.server === server) {
-                    play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle)
+                    play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle, secondary = secondary)
                 }
             }
         }
@@ -3797,7 +3910,7 @@ class Browser(
         val startPosition = if (resumeBack && position > 0L) resumePosition(position) else position
         val dolbyPolicy = DolbyVisionPolicy(activity.window.decorView.display,
             prefs.getString("dolbyVisionMode", "自动"))
-        val transcode = mode != 0 || audio != null || (subtitle != null && subtitle >= 0)
+        val transcode = mode != 0 || audio != null || (subtitle != null && subtitle >= 0 && item.sources.find { it.id == source }?.subtitles?.find { it.index == subtitle }?.codec?.lowercase() !in textCodecs)
         fun recover(reason: PlaybackFailure, at: Long, failedSource: String?) {
             openingTv = null
             if (reason == PlaybackFailure.CANCELLED) return
@@ -3969,10 +4082,10 @@ class Browser(
                     }
                 }) else null,
                 holdForNext = autoNext && (series != null || queued),
-                prepareNext = prepareNext, explicitKernel = explicitKernel,
+                prepareNext = prepareNext, explicitKernel = explicitKernel, secondarySubtitle = secondary, primarySubtitle = subtitle,
                 onStarted = {
                     playbackStarted = true
-                    prepared.selected?.let { selected ->
+                    if (!privatePlayback) prepared.selected?.let { selected ->
                         discPrefs.edit().putString(discKey(stream.sourceId), selected).apply()
                     }
                 },
@@ -4004,13 +4117,13 @@ class Browser(
                             android.widget.Toast.makeText(activity, "杜比视界播放失败，正在使用 HEVC 基础层",
                                 android.widget.Toast.LENGTH_SHORT).show()
                             play(current, item, stream.sourceId, at, mode, audio, subtitle, queued,
-                                resumeBack = false, explicitKernel = EXO, retryBaseLayer = true)
+                                resumeBack = false, explicitKernel = EXO, retryBaseLayer = true, secondary = secondary)
                         }
                         error != null && (error.compatibility || error == PlaybackFailure.PREMATURE) && !transcode &&
                             (!playbackStarted || stream.strm || stream.dolbyVision != null ||
                                 stream.discDirectory || stream.discPlaylist || stream.discImage) &&
                             stream.method != "Transcode" ->
-                            play(current, item, stream.sourceId, at, 1, audio, subtitle, queued, resumeBack = false)
+                            play(current, item, stream.sourceId, at, 1, audio, subtitle, queued, resumeBack = false, secondary = secondary)
                         error != null -> recover(error, at, stream.sourceId)
                         ended && queued -> {
                             val index = queue.keys.indexOf(item.id)
@@ -4035,7 +4148,7 @@ class Browser(
             }, bluRay = bluRay, discTitles = prepared.titles.size > 1) { panel, tracks, change ->
                 fun restart(selected: String = stream.sourceId, sound: Int? = audio,
                             text: Int? = subtitle, level: Int = mode) {
-                    change { at -> play(current, item, selected, at, level, sound, text, queued, resumeBack = false) }
+                    change { at -> play(current, item, selected, at, level, sound, text, queued, resumeBack = false, secondary = secondary.takeIf { selected == stream.sourceId }) }
                 }
                 when (panel) {
                     "其他服务器片源" -> otherSources(current, item, change)
@@ -4065,18 +4178,18 @@ class Browser(
                         (if (v.id == stream.sourceId) "✓  $name" else name) to { restart(v.id, null, null) }
                     })
                     "音轨" -> choices("音轨", tracks + listOf("服务器默认" to {
-                        prefs.edit().remove("audio").apply()
+                        if (!privatePlayback) prefs.edit().remove("audio").apply()
                         restart(sound = null)
                     }) +
                         version?.audio.orEmpty().map { track -> "服务器 · ${track.label}" to { restart(sound = track.index) } })
                     "字幕" -> {
                         val externalIndexes = stream.externalSubtitles.map { it.index }.toSet()
                         choices("字幕", tracks + listOf("关闭服务器字幕" to {
-                            prefs.edit().remove("text").putBoolean("disabled", true).apply()
+                            if (!privatePlayback) prefs.edit().remove("text").putBoolean("disabled", true).apply()
                             restart(text = -1)
                         },
                             "服务器默认" to {
-                                prefs.edit().remove("text").remove("disabled").apply()
+                                if (!privatePlayback) prefs.edit().remove("text").remove("disabled").apply()
                                 restart(text = null)
                             }) + version?.subtitles.orEmpty().filterNot { it.index in externalIndexes }.map { track ->
                             "服务器 · ${track.label}" to { restart(text = track.index) }

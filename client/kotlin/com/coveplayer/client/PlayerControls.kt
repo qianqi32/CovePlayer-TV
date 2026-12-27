@@ -26,13 +26,15 @@ internal class PlayerControls(
     val adjacent: (Boolean, Boolean) -> Unit,
     val scheduleHide: () -> Unit,
     val updateSkip: (String?, Long) -> Unit,
+    val skip: (String, Long) -> Unit,
+    val pendingUndo: () -> Boolean,
     val updateBuffering: (Boolean) -> Unit,
     val release: () -> Unit
 )
 
 internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, player: KernelSession,
                             video: Video, stream: Stream, server: Server?,
-                            danmaku: DanmakuView, hasQueue: Boolean, openPanel: (String) -> Unit): PlayerControls {
+                            danmaku: DanmakuView, hasQueue: Boolean, openPanel: (String) -> Unit, finishEnded: () -> Unit): PlayerControls {
     val handler = Handler(dialog.context.mainLooper)
     val settings = player.settings
     val simple = settings.getBoolean("simpleHud", false)
@@ -293,6 +295,14 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     root.addView(thumbnailCard, FrameLayout.LayoutParams(-2, -2))
 
     var skipEnd = 0L
+    var undoAt: Long? = null
+    val privacyBadge = TextView(dialog.context).apply {
+        text = "无痕"
+        font(14)
+        setTextColor(TvDesign.TEXT)
+        visibility = if (privatePlayback) View.VISIBLE else View.GONE
+    }
+    info.addView(privacyBadge)
     val skip = TextView(dialog.context).apply {
         visibility = View.GONE
         font(13)
@@ -303,12 +313,36 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
             TvDesign.FOCUS_SURFACE,
             dp(TvDesign.RADIUS_LG).toFloat()
         )
-        setOnClickListener { player.seekTo(skipEnd) }
+        isFocusable = false
     }
-    root.addView(skip, FrameLayout.LayoutParams(dp(128), dp(36), Gravity.END or Gravity.BOTTOM).apply {
+    root.addView(skip, FrameLayout.LayoutParams(dp(216), dp(36), Gravity.END or Gravity.BOTTOM).apply {
         setMargins(0, 0, dp(38), dp(128))
     })
 
+    val expireUndo = Runnable {
+        undoAt = null
+        skip.visibility = View.GONE
+        finishEnded()
+    }
+    fun performSkip(label: String, end: Long) {
+        undoAt = player.currentPosition
+        handler.removeCallbacks(expireUndo)
+        handler.postDelayed(expireUndo, 7000)
+        skip.text = "已跳过$label · 按确定撤销"
+        skip.visibility = View.VISIBLE
+        player.seekTo(end)
+    }
+    skip.setOnClickListener {
+        val at = undoAt
+        if (at == null) performSkip(if (skip.text.contains("片尾")) "片尾" else "片头", skipEnd)
+        else {
+            handler.removeCallbacks(expireUndo)
+            undoAt = null
+            skip.visibility = View.GONE
+            player.seekTo(at)
+            player.play()
+        }
+    }
     val gestureBanner = TextView(dialog.context).apply {
         visibility = View.GONE
         isFocusable = false
@@ -617,6 +651,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     settings.registerOnSharedPreferenceChangeListener(observer)
     val refresh = object : Runnable {
         override fun run() {
+            privacyBadge.visibility = if (privatePlayback) View.VISIBLE else View.GONE
             val duration = player.duration.takeIf { it > 0 } ?: video.durationMs
             val position = player.currentPosition
             if (duration > 0 && duration != lastChapterDuration) {
@@ -699,7 +734,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         info.visibility = View.VISIBLE
         stats.run()
         backButton.visibility = if (root.isInTouchMode) View.VISIBLE else View.GONE
-        skip.visibility = View.GONE
+        if (undoAt == null) skip.visibility = View.GONE
         if (!pause.isInTouchMode) pause.requestFocus()
         handler.removeCallbacks(refresh)
         refresh.run()
@@ -941,6 +976,10 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
                     key == KeyEvent.KEYCODE_NUMPAD_ENTER || key == KeyEvent.KEYCODE_BUTTON_A
                 val horizontal = key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT
                 when {
+                    isOk && undoAt != null -> {
+                        if (!down && !event.isCanceled) skip.performClick()
+                        true
+                    }
                     isOk && shown && progress.hasFocus() -> {
                         if (down && event.repeatCount == 0) {
                             val target = previewTarget
@@ -1001,10 +1040,12 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         previous.visibility = if (before) View.VISIBLE else View.GONE
         next.visibility = if (after) View.VISIBLE else View.GONE
     }, ::scheduleHide, { name, end ->
-        skipEnd = end
-        if (skip.text != name.orEmpty()) skip.text = name
-        skip.visibility = if (name != null && controls.visibility != View.VISIBLE) View.VISIBLE else View.GONE
-    }, ::updateBuffering, {
+        if (undoAt == null) {
+            skipEnd = end
+            if (skip.text != name.orEmpty()) skip.text = name
+            skip.visibility = if (name != null && controls.visibility != View.VISIBLE) View.VISIBLE else View.GONE
+        }
+    }, ::performSkip, { undoAt != null }, ::updateBuffering, {
         handler.removeCallbacks(refresh)
         settings.unregisterOnSharedPreferenceChangeListener(observer)
         if (android.os.Build.VERSION.SDK_INT >= 18 && root.viewTreeObserver.isAlive) {

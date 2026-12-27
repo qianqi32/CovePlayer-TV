@@ -208,7 +208,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 main.post {
                     if (owner == generation) {
                         if (opened) {
-                            if (name == "MPV") assOverride(assMode)
+                            if (name == "MPV") { assOverride(assMode); secondaryScale(secondarySize) }
                             poll(true)
                         } else failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
                     }
@@ -365,6 +365,12 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun tracks(type: Int) = available[type].orEmpty()
 
+    private var secondarySize = 1f
+    override fun secondaryScale(scale: Float) {
+        if (name != "MPV") return
+        secondarySize = scale
+        updateSubtitle(-1, "scale:$scale")
+    }
     override fun secondary(index: Int) = updateSubtitle(index, "")
     override fun assOverride(mode: String) {
         assMode = mode

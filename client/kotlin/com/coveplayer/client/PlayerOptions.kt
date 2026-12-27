@@ -22,6 +22,7 @@ internal class PlayerOptions(
     private val choices: (String, List<Pair<String, () -> Unit>>) -> Unit,
     private val information: (String, String) -> Unit,
     private val timeline: SubtitleTimeline,
+    private val second: SubtitleTimeline,
     private val prefetch: PlaybackPrefetch.Session? = null,
     private val bluRay: BluRayTitle? = null,
     private val changeAngle: ((Int, Long) -> Unit)? = null
@@ -81,7 +82,7 @@ internal class PlayerOptions(
     }
 
     // 每段只跳一次，用户回退时可以重看。手动范围优先于服务端片段和章节。
-    fun updateMarkedSection(prompt: (String?, Long) -> Unit) {
+    fun updateMarkedSection(prompt: (String?, Long) -> Unit, skip: (String, Long) -> Unit) {
         val position = player.currentPosition
         val duration = player.duration
         if (duration <= 0 || !player.isCurrentMediaItemSeekable) return prompt(null, 0)
@@ -92,14 +93,14 @@ internal class PlayerOptions(
             if (policy == "关闭") return prompt(null, 0)
             if (!skippedIntro && policy == "自动跳过") {
                 skippedIntro = true
-                player.seekTo(opening.last + 1)
+                skip("片头", opening.last + 1)
             } else return prompt("跳过片头  ›", opening.last + 1)
         } else if (ending != null && position in ending) {
             val policy = player.settings.skipPolicy("skipCredits")
             if (policy == "关闭") return prompt(null, 0)
             if (!skippedCredits && policy == "自动跳过") {
                 skippedCredits = true
-                player.seekTo(ending.last + 1)
+                skip("片尾", ending.last + 1)
             } else return prompt("跳过片尾  ›", ending.last + 1)
         }
         prompt(null, 0)
@@ -156,6 +157,10 @@ internal class PlayerOptions(
     fun applySubtitleStyle() {
         player.active.subtitles?.let { style(it) }
         style(timeline.overlay)
+        style(second.overlay)
+        val size = sizes.getValue(selection("secondarySize", sizes))
+        second.overlay.setFractionalTextSize(size)
+        player.active.secondaryScale(size / 0.0533f)
     }
 
     private fun style(subtitles: androidx.media3.ui.SubtitleView) {
@@ -174,7 +179,7 @@ internal class PlayerOptions(
 
     private fun selection(key: String, values: Map<String, *>): String {
         val saved = prefs.getString(key, null)
-        return saved?.takeIf { it in values } ?: if (key == "size") "标准" else values.keys.first()
+        return saved?.takeIf { it in values } ?: if (key == "size" || key == "secondarySize") "标准" else values.keys.first()
     }
 
     private fun setting(title: String, key: String, values: Map<String, *>): Pair<String, () -> Unit> {
@@ -209,6 +214,7 @@ internal class PlayerOptions(
         openPanel: ((String) -> Unit)? = null
     ) {
         val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.add(privacyOption())
         toggleDanmaku?.let { options.add(it) }
         for ((label, key) in listOf("播放信息 OSD" to "hudOsd", "弹幕热力图" to "hudHeat")) {
             fun enabled() = player.settings.getBoolean(key, key == "hudHeat")
@@ -350,9 +356,9 @@ internal class PlayerOptions(
         val options = mutableListOf<Pair<String, () -> Unit>>()
         if (type == C.TRACK_TYPE_TEXT && player.active.name == "MPV") {
             val mpv = player.active
-            options.add("次字幕（顶部）" to {
+            options.add("次字幕 · MPV 内置" to {
                 choices("选择次字幕", listOf("关闭" to { mpv.secondary(-1) }) + mpv.tracks(type).mapIndexedNotNull { i, track ->
-                    if (track.selected) null else track.label to { mpv.secondary(i) }
+                    if (track.selected) null else track.label to { second.clear(); mpv.secondary(i) }
                 })
             })
             options.add("ASS 样式覆盖" to {
@@ -372,13 +378,13 @@ internal class PlayerOptions(
                 if (type == C.TRACK_TYPE_TEXT) editor.remove("disabled").putString("text", language)
                     .putString("text-label", track.label)
                 else editor.putString("audio", language).putString("audio-label", track.label)
-                editor.apply()
+                if (!privatePlayback) editor.apply()
             })
         }
         if (type == C.TRACK_TYPE_TEXT && options.isNotEmpty() && stream.method != "Transcode") {
             options.add("关闭内置字幕" to {
                 timeline.clear()
-                prefs.edit().putBoolean("disabled", true).remove("text").remove("text-label").apply()
+                if (!privatePlayback) prefs.edit().putBoolean("disabled", true).remove("text").remove("text-label").apply()
                 player.select(type, -1)
             })
         }

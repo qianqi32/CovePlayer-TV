@@ -80,13 +80,22 @@ internal fun SelectionDialog(title: String, choices: List<Pair<String, () -> Uni
 internal fun DetailScreen(library: Library, item: Video, browser: Browser, loader: ImageLoader, reduced: Boolean) {
     val context = LocalContext.current
     val series = if (item.series) item.id else item.seriesId
-    var sourceId by rememberSaveable { mutableStateOf<String?>(null) }
-    val version = item.sources.firstOrNull { it.id == sourceId } ?: item.sources.singleOrNull()
-    val playbackSource = version?.id?.takeIf { it == sourceId }
-    val extras = remember(library, playbackSource) { browser.detailExtras(library, item, playbackSource) }
     var dialog by remember { mutableStateOf("") }
     var current by remember(library) { mutableStateOf(if (item.series) library.videos.firstOrNull { it.positionMs > 0 }
         ?: library.videos.firstOrNull { !it.played } ?: library.videos.firstOrNull() else item) }
+    var focusedEpisode by remember(library) { mutableStateOf<Video?>(null) }
+    val candidate = focusedEpisode ?: current ?: item
+    var target by remember(library, candidate.id) { mutableStateOf(candidate) }
+    var selection by remember(library, candidate.id) { mutableStateOf(browser.remembered(candidate)) }
+    var resources by remember(library, candidate.id) { mutableStateOf(emptyList<DetailSource>()) }
+    val sourceId = selection.source
+    val version = target.sources.find { it.id == sourceId } ?: target.sources.firstOrNull()
+    fun choose(value: PlaybackChoice) { selection = value }
+    fun selectResource(row: DetailSource) {
+        if (row.account == library.server.account.deviceId) choose(PlaybackChoice(row.version.id))
+        else browser.launchResource(library, target, row)
+    }
+    val extras = remember(library, target, selection) { browser.detailExtras(library, target, sourceId) }
     var resumeError by remember(library) { mutableStateOf("") }
     LaunchedEffect(library) {
         if (item.series) {
@@ -103,6 +112,24 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
             } catch (error: Exception) {
                 resumeError = "续播记录 · ${failureMessage(error)}"
             }
+        }
+    }
+    LaunchedEffect(library, candidate.id) {
+        if (candidate.series) return@LaunchedEffect
+        kotlinx.coroutines.delay(220)
+        try {
+            val details = if (candidate.id == item.id) item else kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                library.cache.Read().details(candidate.id)
+            }
+            target = details
+            if (selection.source == null) selection = browser.remembered(details)
+            val account = library.server.account
+            resources = details.sources.map { DetailSource(account.deviceId, account.displayName, details, it) }
+            resources = kotlinx.coroutines.runInterruptible(Dispatchers.IO) { browser.resources(library, details) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            resumeError = failureMessage(e)
         }
     }
     val primary = remember { FocusRequester() }
@@ -222,14 +249,14 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                         )
                     }
                     Spacer(Modifier.height(4.dp))
-                    val target = current
+                    val playable = !target.series
                     // 主操作条（进度融入播放胶囊）+ 右侧克制圆形图标
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        if (target != null) {
+                        if (playable) {
                             val progressFraction = if (target.durationMs > 0 && target.positionMs > 0) {
                                 (target.positionMs.toFloat() / target.durationMs).coerceIn(0f, 1f)
                             } else 0f
@@ -243,7 +270,7 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                                 subtitle = subtitle,
                                 progress = progressFraction,
                                 modifier = Modifier.focusRequester(primary)
-                            ) { browser.playDetail(library, target, playbackSource) }
+                            ) { browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary) }
                         } else {
                             TvButton("暂无剧集 · 返回", Modifier.focusRequester(primary), variant = TvButtonVariant.Primary, click = browser::back)
                         }
@@ -259,7 +286,7 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                             iconTint = if (item.played) TvColors.Success else TvColors.Text,
                             active = item.played
                         ) { browser.togglePlayed(library, item) }
-                        if (item.sources.size > 1) TvCircleIconButton(
+                        if (target.sources.isNotEmpty()) TvCircleIconButton(
                             icon = R.drawable.detail_versions,
                             contentDescription = "选择版本"
                         ) { dialog = "选择版本" }
@@ -276,22 +303,25 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                 }
 
                 if (series != null) Episodes(
-                    library, item, series, current, browser, loader, playbackSource,
+                    library, item, series, current, browser, loader, { focusedEpisode = it }, { episode ->
+                        if (episode.id == target.id) browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary)
+                        else browser.playDetail(library, episode, null)
+                    },
                     Modifier.area("选集"), restore == "选集"
                 )
-                if (item.sources.size > 1) {
+                if (resources.isNotEmpty()) {
                     VersionStrip(
-                        serverName = library.server.account.displayName,
-                        sources = item.sources,
+                        account = library.server.account.deviceId,
+                        sources = resources,
                         selectedId = sourceId,
                         modifier = Modifier.area("资源与版本")
-                    ) { chosen -> sourceId = if (sourceId == chosen) null else chosen }
+                    ) { selectResource(it) }
                 }
                 if (item.credits.isNotEmpty()) Credits(
                     item, loader, Modifier.area("演职人员"), restore == "演职人员"
                 ) { browser.showCredit(library, it) }
                 Similar(library, series ?: item.id, loader, browser, Modifier.area("相似推荐"), restore == "相似推荐")
-                MediaInformation(item, version, browser, Modifier.area("媒体信息"), restore == "媒体信息")
+                MediaInformation(target, version, browser, Modifier.area("媒体信息"), restore == "媒体信息")
             }
 
             if (section == "详情") Box(
@@ -311,10 +341,14 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
             when (dialog) {
                 "更多操作" -> SelectionDialog(dialog, extras, selected = -1) { dialog = "" }
                 "选择版本" -> {
-                    val versions = listOf("自动选版" to { sourceId = null }) + item.sources.map { source ->
-                        listOf(source.name, source.format).filter { it.isNotBlank() }.joinToString("  ·  ") to { sourceId = source.id }
+                    val versions = listOf<Pair<String, () -> Unit>>(
+                        "自动选版" to { choose(PlaybackChoice()) },
+                        "音轨与字幕" to { browser.configureTracks(target, selection, ::choose) },
+                        "筛选全部资源" to { browser.filterResources(resources, ::selectResource) }
+                    ) + target.sources.map { source ->
+                        listOf(source.name, source.format).filter { it.isNotBlank() }.joinToString("  ·  ") to { choose(PlaybackChoice(source.id)) }
                     }
-                    SelectionDialog(dialog, versions, item.sources.indexOfFirst { it.id == sourceId } + 1) { dialog = "" }
+                    SelectionDialog(dialog, versions, target.sources.indexOfFirst { it.id == sourceId }.let { if (it < 0) 0 else it + 3 }) { dialog = "" }
                 }
             }
         }
@@ -323,11 +357,11 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
 
 @Composable
 private fun VersionStrip(
-    serverName: String,
-    sources: List<Version>,
+    account: String,
+    sources: List<DetailSource>,
     selectedId: String?,
     modifier: Modifier,
-    onSelect: (String) -> Unit
+    onSelect: (DetailSource) -> Unit
 ) {
     Column(modifier.padding(top = 20.dp)) {
         RailTitle("资源与版本")
@@ -335,9 +369,12 @@ private fun VersionStrip(
             contentPadding = PaddingValues(horizontal = gutter, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            itemsIndexed(sources) { _, source ->
+            itemsIndexed(sources, key = { _, row -> "${row.account}:${row.video.id}:${row.version.id}" }) { _, row ->
+                val source = row.version
+                val best = source.bitrate > 0 && source.bitrate == sources.maxOf { it.version.bitrate }
+                val serverName = row.server + if (best) " · 最高码率" else ""
                 var focused by remember { mutableStateOf(false) }
-                val active = source.id == selectedId || (selectedId == null && sources.singleOrNull() == source)
+                val active = row.account == account && (source.id == selectedId || selectedId == null && sources.size == 1)
                 val scale by animateFloatAsState(if (focused) TvDesign.FOCUS_SCALE_BUTTON else 1f, tween(TvDesign.ANIM_FOCUS_MS), label = "ver-scale")
                 val bg = when {
                     focused -> TvColors.FocusSurface
@@ -359,7 +396,7 @@ private fun VersionStrip(
                         .clip(TvShapes.Md)
                         .background(bg)
                         .border(if (focused || active) 1.5.dp else 0.75.dp, border, TvShapes.Md)
-                        .clickable { onSelect(source.id) }
+                        .clickable { onSelect(row) }
                         .padding(horizontal = 14.dp, vertical = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
@@ -379,7 +416,7 @@ private fun VersionStrip(
                         }
                     }
                     if (source.format.isNotBlank()) {
-                        Text(source.format, color = fg.copy(alpha = 0.9f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(row.summary, color = fg.copy(alpha = 0.9f), fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                     Text(source.name, color = sub, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }

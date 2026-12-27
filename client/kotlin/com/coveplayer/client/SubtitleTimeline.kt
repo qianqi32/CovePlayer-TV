@@ -212,7 +212,8 @@ internal class SubtitleTimeline(
     val overlay: SubtitleView,
     private val choices: (String, List<Pair<String, () -> Unit>>) -> Unit,
     private val search: (String, (String) -> Unit) -> Unit,
-    private val information: (String, String) -> Unit
+    private val information: (String, String) -> Unit,
+    private val secondary: Boolean = false
 ) : Runnable {
     private val handler = Handler(Looper.getMainLooper())
     private var lines = emptyList<Caption>()
@@ -235,7 +236,8 @@ internal class SubtitleTimeline(
         val worker = Thread {
             val owner = Thread.currentThread()
             try {
-                val result = open().use { parseCaptions(it, context, player.subtitleConversion) }
+                val captions = open().use { parseCaptions(it, context, player.subtitleConversion) }
+                val result = if (secondary) Captions(captions.lines, null) else captions
                 if (owner.isInterrupted) return@Thread
                 val guard = result.script?.let {
                     AssGuard(context.getSharedPreferences("ass-render-guard", android.content.Context.MODE_PRIVATE),
@@ -278,7 +280,7 @@ internal class SubtitleTimeline(
                         parsed?.close()
                         return@post
                     }
-                    if (lines.isEmpty()) player.externalSubtitle(true)
+                    if (secondary) player.active.secondary(-1) else if (lines.isEmpty()) player.externalSubtitle(true)
                     activeTag = tag
                     retryStyle = if (result.script != null) ({ load(tag, true, open) }) else null
                     lines = result.lines
@@ -347,7 +349,9 @@ internal class SubtitleTimeline(
         val text = active.asReversed().joinToString("\n")
         if (text != current) {
             current = text
-            overlay.setCues(if (text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(text).build()))
+            overlay.setCues(if (text.isEmpty()) emptyList() else listOf(Cue.Builder().setText(text).apply {
+                if (secondary) setLine(0.07f, Cue.LINE_TYPE_FRACTION).setLineAnchor(Cue.ANCHOR_TYPE_START)
+            }.build()))
         }
         handler.postDelayed(this, 100)
     }
@@ -382,7 +386,7 @@ internal class SubtitleTimeline(
         lastEnd = LongArray(0)
         current = ""
         overlay.setCues(emptyList())
-        player.externalSubtitle(false)
+        if (!secondary) player.externalSubtitle(false)
     }
 
     fun actions(): List<Pair<String, () -> Unit>> {

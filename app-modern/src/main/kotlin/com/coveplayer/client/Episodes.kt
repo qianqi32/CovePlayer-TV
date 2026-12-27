@@ -38,7 +38,7 @@ private val layouts = listOf("剧照", "列表", "数字")
 
 @Composable
 internal fun Episodes(library: Library, item: Video, series: String, current: Video?, browser: Browser,
-                      loader: ImageLoader, source: String?, modifier: Modifier, restore: Boolean) {
+                      loader: ImageLoader, focusedEpisode: (Video) -> Unit, play: (Video) -> Unit, modifier: Modifier, restore: Boolean) {
     var mode by rememberSaveable { mutableIntStateOf(0) }
     var season by rememberSaveable { mutableStateOf<String?>(null) }
     var offset by rememberSaveable { mutableIntStateOf(-1) }
@@ -124,10 +124,11 @@ internal fun Episodes(library: Library, item: Video, series: String, current: Vi
                                     season = seasonId
                                     offset = start
                                     selected = episode.id
+                                    focusedEpisode(episode)
                                 }
                             }.clickable {
                                 selected = episode.id
-                                browser.playDetail(library, if (item.id == episode.id) item else episode, source)
+                                play(episode)
                             })
                     }
                 }

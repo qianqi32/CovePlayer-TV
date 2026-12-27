@@ -36,7 +36,7 @@ data class Video(val id: String, val title: String, val poster: String, val seri
             val communityRating: Double? = null, val premiereDate: String = "", val kind: String = "",
             val trickplay: Map<String, List<TrickplayTile>> = emptyMap(),
             val episodeCount: Int = 0, val officialRating: String = "", val imdbId: String = "",
-            val lastPlayed: String = "")
+            val lastPlayed: String = "", val originalTitle: String = "")
 data class TrickplayTile(val width: Int, val height: Int, val columns: Int, val rows: Int,
                          val count: Int, val intervalMs: Int) {
     val valid get() = width in 1..1280 && height in 1..720 && columns in 1..64 && rows in 1..64 &&
@@ -48,9 +48,10 @@ data class Person(val id: String, val name: String, val role: String = "", val b
 }
 data class Chapter(val name: String, val startMs: Long, val marker: String)
 class MediaSegment(val intro: Boolean, val startMs: Long, val endMs: Long)
-data class Track(val index: Int, val label: String)
+data class Track(val index: Int, val label: String, val language: String = "", val codec: String = "")
 data class Version(val id: String, val name: String, val audio: List<Track>, val subtitles: List<Track>,
-              val format: String = "")
+              val format: String = "", val bitrate: Long = 0, val resolution: String = "",
+              val range: String = "", val codec: String = "", val fps: Double = 0.0)
 data class Folder(val id: String, val name: String, val collectionType: String = "", val image: String? = null)
 data class Query(val title: String = "最近添加", val search: String? = null,
             val favorites: Boolean = false, val seriesId: String? = null, val offset: Int = 0,
@@ -322,7 +323,7 @@ class Server(address: String, private val deviceId: String, private val transpor
                 val number = track.getInt("Index")
                 Track(number, track.text("DisplayTitle").ifBlank {
                     "#$number  " + track.text("Language") + "  " + track.text("Codec")
-                })
+                }, track.text("Language"), track.text("Codec"))
             }
             val video = (0 until streams.length()).asSequence().map { streams.getJSONObject(it) }
                 .firstOrNull { it.text("Type").equals("Video", true) }
@@ -340,7 +341,18 @@ class Server(address: String, private val deviceId: String, private val transpor
                 source.text("Container").uppercase(), audio.firstOrNull()?.label
             ).filter { it.isNotBlank() }.joinToString("  ·  ")
             Version(source.getString("Id"), source.text("Name").ifBlank { "版本 ${index + 1}" },
-                audio, tracks("Subtitle"), format)
+                audio, tracks("Subtitle"), format, bitrate, when {
+                    width >= 7600 || height >= 4200 -> "8K"
+                    width >= 3800 || height >= 2100 -> "4K"
+                    width >= 1900 || height >= 1040 -> "1080P"
+                    height > 0 -> "${height}P"
+                    else -> ""
+                }, when {
+                    video?.dolbyVision() != null -> "DV"
+                    video?.text("VideoRangeType").orEmpty().contains("HDR", true) || video?.text("VideoRange").equals("HDR", true) -> "HDR"
+                    else -> "SDR"
+                }, video?.text("Codec").orEmpty().uppercase(),
+                video?.optDouble("RealFrameRate", video.optDouble("AverageFrameRate", 0.0)) ?: 0.0)
         }
         val duration = item.optLong("RunTimeTicks") / 10000
         val year = item.text("ProductionYear")
@@ -428,7 +440,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             item.optDouble("CommunityRating").takeIf { it > 0 && it <= 10 }, item.text("PremiereDate").take(10),
             item.text("Type"), item.optJSONObject("Trickplay")?.let(::trickplay).orEmpty(), episodeCount,
             item.text("OfficialRating"), item.optJSONObject("ProviderIds")?.text("Imdb").orEmpty(),
-            data?.text("LastPlayedDate").orEmpty())
+            data?.text("LastPlayedDate").orEmpty(), item.text("OriginalTitle"))
     }
 
     private fun trickplay(sources: JSONObject): Map<String, List<TrickplayTile>> = buildMap {
@@ -582,7 +594,21 @@ class Server(address: String, private val deviceId: String, private val transpor
     fun counterparts(video: Video): List<Video> {
         val ids = listOfNotNull(video.tmdbId.takeIf { it > 0 }?.let { "tmdb.$it" },
             video.tvdbId.takeIf { it > 0 }?.let { "tvdb.$it" }, video.imdbId.takeIf { it.isNotBlank() }?.let { "imdb.$it" })
-        if (ids.isEmpty() || video.kind !in listOf("Movie", "Episode", "Series")) return emptyList()
+        if (video.kind !in listOf("Movie", "Episode", "Series")) return emptyList()
+        if (ids.isEmpty()) {
+            if (video.kind == "Episode") return emptyList() // 分集通过剧名和季集号匹配。
+            fun normalize(value: String) = value.lowercase().filter { it.isLetterOrDigit() }
+            val terms = listOf(video.title, video.originalTitle).filter { normalize(it).isNotEmpty() }.distinct()
+            val names = terms.map(::normalize)
+            return terms.flatMap { term ->
+                val rows = request("$itemsPath?UserId=$userId&Recursive=true&IncludeItemTypes=${video.kind}" +
+                    "&SearchTerm=${term.encoded()}&Fields=OriginalTitle,ProductionYear,MediaSources,MediaStreams&Limit=30").getJSONArray("Items")
+                List(rows.length()) { this.video(rows.getJSONObject(it)) }
+            }.distinctBy { it.id }.filter { other ->
+                other.kind == video.kind && (video.year.isBlank() || other.year.isBlank() || video.year == other.year) &&
+                    (normalize(other.title) in names || normalize(other.originalTitle) in names)
+            }
+        }
         val path = "$itemsPath?UserId=$userId&Recursive=true&IncludeItemTypes=${video.kind}" +
             "&AnyProviderIdEquals=${ids.joinToString(",").encoded()}&Fields=ProviderIds,MediaSources,MediaStreams,SeriesName,ParentIndexNumber,IndexNumber&Limit=30&EnableUserData=true"
         val items = request(path).getJSONArray("Items")
@@ -643,7 +669,7 @@ class Server(address: String, private val deviceId: String, private val transpor
     }
 
     fun details(id: String): Video {
-        val fields = "Fields=MediaSources,MediaStreams,Overview,Genres,People,Chapters,ProviderIds,PremiereDate,ImageTags,BackdropImageTags,OfficialRating,RecursiveItemCount"
+        val fields = "Fields=OriginalTitle,MediaSources,MediaStreams,Overview,Genres,People,Chapters,ProviderIds,PremiereDate,ImageTags,BackdropImageTags,OfficialRating,RecursiveItemCount"
         val item = withEmbyRoute { address ->
             // Emya 的列表接口不按 Ids 过滤，直接读取用户的单条详情。
             if (!address.endsWith("/emby", true) || account.jellyfin) {
@@ -1000,7 +1026,6 @@ class Server(address: String, private val deviceId: String, private val transpor
             val entry = sourceStreams.optJSONObject(i) ?: return@mapNotNull null
             if (!entry.text("Type").equals("Subtitle", true)) return@mapNotNull null
             val delivery = entry.text("DeliveryUrl")
-            if (!entry.optBoolean("IsExternal") && delivery.isBlank()) return@mapNotNull null
             val deliveryExt = delivery.substringBefore('?').substringAfterLast('.', "").lowercase()
             val codec = entry.text("Codec").lowercase()
             val ext = when (deliveryExt.ifBlank { codec }) {

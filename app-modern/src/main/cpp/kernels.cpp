@@ -467,7 +467,9 @@ JNIEXPORT jboolean JNICALL JNI(subtitleOption)(JNIEnv* env, jobject, jlong handl
     if (env->GetStringLength(mode)) {
         const char* value = env->GetStringUTFChars(mode, nullptr);
         if (!value) return false;
-        bool ok = mpv_set_property_string(s.mpv, "sub-ass-override", value) >= 0;
+        const bool scale = std::string(value).rfind("scale:", 0) == 0;
+        bool ok = scale ? mpv_set_property_string(s.mpv, "secondary-sub-scale", value + 6) >= 0
+                        : mpv_set_property_string(s.mpv, "sub-ass-override", value) >= 0;
         env->ReleaseStringUTFChars(mode, value);
         return ok;
     }
