@@ -45,6 +45,7 @@ internal object ProfileBackup {
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
         "audioProcessing" to setOf("原始", "人声清晰", "夜间动态压缩"),
         "dmConversion" to setOf("保留原文", "转简体", "转繁体"),
+        "seekCapture" to setOf("关闭", "仅本地与局域网（推荐）", "全部片源"),
         "secondarySize" to setOf("小", "标准", "大"),
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),

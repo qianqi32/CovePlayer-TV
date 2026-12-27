@@ -27,7 +27,8 @@ private val seekDecoder = Executors.newSingleThreadExecutor()
 
 internal class SeekThumbnails private constructor(
     private val handler: Handler,
-    private val server: Server,
+    private val server: Server?,
+    private val capture: ((Long) -> Bitmap?)?,
     private val stream: Stream,
     private val tile: TrickplayTile?,
     private val lowMemory: Boolean,
@@ -39,7 +40,7 @@ internal class SeekThumbnails private constructor(
     private var loadingIndex = -1
     private var failedIndex = -1
     private var decoding = false
-    private var closed = false
+    @Volatile private var closed = false
     private val cache = object : LruCache<Int, Bitmap>(if (lowMemory) 512 * 1024 else 2 * 1024 * 1024) {
         override fun sizeOf(key: Int, value: Bitmap) = value.byteCount
     }
@@ -88,6 +89,23 @@ internal class SeekThumbnails private constructor(
             return
         }
         val index = if (tile == null) 0 else requireNotNull(frame) / (tile.columns * tile.rows)
+        if (server == null || failedIndex == index || loaded?.invalidFrame == frame && frame != null) {
+            val read = capture ?: return
+            val key = -1 - (at / 1000).toInt()
+            cache.get(key)?.let { show(it); return }
+            if (decoding) return
+            decoding = true
+            seekDecoder.execute {
+                val bitmap = if (closed) null else runCatching { read(at) }.getOrNull()
+                handler.post {
+                    decoding = false
+                    if (closed) return@post
+                    if (bitmap != null) cache.put(key, bitmap)
+                    if (position == at) show(bitmap) else display()
+                }
+            }
+            return
+        }
         if (loaded?.index != index) {
             if (index != failedIndex && (loading == null || loadingIndex != index)) fetch(index)
             return
@@ -108,6 +126,7 @@ internal class SeekThumbnails private constructor(
 
     private fun fetch(index: Int) {
         loading?.cancel()
+        val server = server ?: return
         val url = server.previewUrl(stream.itemId, stream.sourceId, tile?.width ?: 320, index.takeIf { tile != null })
         if (!server.sameServer(url)) return
         val request = Request.Builder().url(url)
@@ -216,13 +235,17 @@ internal class SeekThumbnails private constructor(
 
     companion object {
         fun open(handler: Handler, server: Server?, stream: Stream, video: Video, lowMemory: Boolean,
+                 context: android.content.Context, settings: android.content.SharedPreferences,
                  show: (Bitmap?) -> Unit): SeekThumbnails? {
-            if (server == null || stream.itemId != video.id || stream.sourceId.isBlank() ||
-                stream.method !in setOf("DirectPlay", "DirectStream", "Transcode")) return null
             val tile = video.trickplay.entries.firstOrNull { it.key.equals(stream.sourceId, true) }?.value
                 ?.filter { it.valid }?.minByOrNull { kotlin.math.abs(it.width - if (lowMemory) 160 else 320) }
-            if (server.account.jellyfin && tile == null) return null
-            return SeekThumbnails(handler, server, stream, tile, lowMemory, show)
+            val archive = server?.takeIf { stream.itemId == video.id && stream.sourceId.isNotBlank() &&
+                stream.method in setOf("DirectPlay", "DirectStream", "Transcode") && (!it.account.jellyfin || tile != null) }
+            val mode = settings.getString("seekCapture", "关闭")
+            val reader = if (mode == "关闭" || stream.hls) null else
+                frameReader(context.applicationContext, stream, mode == "全部片源")
+            if (reader == null && archive == null) return null
+            return SeekThumbnails(handler, archive, reader, stream, tile, lowMemory, show)
         }
 
         private fun sampleSize(width: Int, height: Int): Int {

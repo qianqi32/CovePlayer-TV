@@ -308,6 +308,11 @@ internal class PlayerSettings(
             add(audioTunnel())
             if (android.os.Build.VERSION.SDK_INT >= 28 || "MPV" in kernels) add(processing())
         },
-        "画面" to listOf(label("画面比例", "resize", "适应屏幕"), dolbyVisionMode(), prefetch()),
+        "画面" to buildList {
+            add(label("画面比例", "resize", "适应屏幕"))
+            add(dolbyVisionMode())
+            add(prefetch())
+            if (kernels.size > 1) add(label("无缩略图时实时抓帧", "seekCapture", "关闭"))
+        },
     ) + kernels.map { "$it 高级设置" to advanced(it) }
 }

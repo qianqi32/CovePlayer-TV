@@ -285,7 +285,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     thumbnail.visibility = View.GONE
     thumbnailCaption.width = thumbnailWidth
     val thumbnails = if (!settings.getBoolean("hudThumbnail", true)) null else
-        SeekThumbnails.open(handler, server, stream, video, reducedMemory) { bitmap ->
+        SeekThumbnails.open(handler, server, stream, video, reducedMemory, dialog.context, settings) { bitmap ->
             if (controls.visibility == View.VISIBLE && (progress.preview != null || progress.isScrubbing)) {
                 thumbnail.setImageBitmap(bitmap)
                 thumbnail.visibility = if (bitmap == null) View.GONE else View.VISIBLE

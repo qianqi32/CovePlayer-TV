@@ -38,6 +38,9 @@ internal fun bluRayTsExtractor(clock: androidx.media3.common.util.TimestampAdjus
     TsExtractor(TsExtractor.MODE_SINGLE_PMT, clock, BluRayPayloadReaders(languages),
         1500 * TsExtractor.TS_PACKET_SIZE)
 
+@Suppress("UNUSED_PARAMETER")
+internal fun frameReader(context: Context, stream: com.coveplayer.core.Stream, all: Boolean): ((Long) -> android.graphics.Bitmap?)? = null
+
 internal val kernels = listOf(EXO)
 
 internal fun createKernel(context: Context, name: String, stream: com.coveplayer.core.Stream,
