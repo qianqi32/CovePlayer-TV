@@ -6,6 +6,7 @@ import android.os.SystemClock
 import com.coveplayer.core.HttpsOrigin
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
+import java.io.ByteArrayOutputStream
 import java.io.Closeable
 import java.io.DataInputStream
 import java.io.IOException
@@ -44,6 +45,7 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
 
     private val path = "/" + UUID.randomUUID().toString()
     private val token = UUID.randomUUID().toString().replace("-", "")
+    private val formToken = UUID.randomUUID().toString()
     private val remotePath = "$path/remote"
     private val listener = ServerSocket(0, 4, address).apply { soTimeout = 1000 }
     private val host = "${address.hostAddress}:${listener.localPort}"
@@ -104,66 +106,93 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
             header.append(input.readUnsignedByte().toChar())
         }
         val lines = header.toString().split("\r\n")
-        val fields = lines.drop(1).filter { ':' in it }.associate { it.substringBefore(':').lowercase() to it.substringAfter(':').trim() }
-        if (fields["host"] != host || !lanHttpEnabled || SystemClock.elapsedRealtime() >= deadline) return respond(socket, "二维码已过期", "403 Forbidden")
         val request = lines.first().split(' ')
-        if (request.size != 3) return respond(socket, "页面不存在", "404 Not Found")
+        val head = request.first() == "HEAD"
+        fun send(content: String, status: String = "200 OK", type: String = "text/html") =
+            respond(socket, content, status, type, head)
+        if (request.size != 3) return send("页面不存在", "404 Not Found")
+        val fields = mutableMapOf<String, String>()
+        val unique = setOf("host", "origin", "authorization", "content-length", "transfer-encoding", "content-type")
+        for (line in lines.drop(1)) {
+            if (line.isEmpty()) break
+            val key = line.substringBefore(':').lowercase()
+            if (':' !in line || key.isBlank() || key != key.trim() || key in unique && key in fields) {
+                return send("请求头无效", "400 Bad Request")
+            }
+            fields[key] = line.substringAfter(':').trim()
+        }
+        if (fields["host"] != host || !lanHttpEnabled || SystemClock.elapsedRealtime() >= deadline) {
+            return send("二维码已过期", "403 Forbidden")
+        }
+        val readOnly = head || request[0] == "GET"
         val target = request[1]
         // 自动展示的添加码不开放工作台、日志或遥控权限。
-        if (onVisit != null && target != path) return respond(socket, "页面不存在", "404 Not Found")
+        if (onVisit != null && target != path) return send("页面不存在", "404 Not Found")
         val isRemote = target == remotePath
-        if (target == "$path/logs" && request[0] == "GET" && fields["authorization"] == "Bearer $token" && paired) {
-            return respond(socket, TvDiagnostics.report(), type = "text/plain")
+        if (target == "$path/logs" && readOnly && fields["authorization"] == "Bearer $token" && paired) {
+            return send(TvDiagnostics.report(), type = "text/plain")
         }
         val isState = target == "$path/api/state"
-        if (target != path && !isRemote && !isState) return respond(socket, "页面不存在", "404 Not Found")
+        if (target != path && !isRemote && !isState) return send("页面不存在", "404 Not Found")
         val bearer = fields["authorization"] == "Bearer $token"
-        if (isRemote && request[0] == "GET" && !bearer) return respond(socket, workbenchShell())
-        if ((isRemote || isState) && !bearer) return respond(socket, "工作台授权已失效", "401 Unauthorized")
-        if (request[0] == "GET") {
+        if (isRemote && readOnly && !bearer) return send(workbenchShell())
+        if ((isRemote || isState) && !bearer) return send("工作台授权已失效", "401 Unauthorized")
+        if (readOnly) {
             if (isState) {
                 val info = runCatching { state() }.getOrElse {
-                    return respond(socket, "工作台已关闭", "403 Forbidden")
+                    return send("工作台已关闭", "403 Forbidden")
                 }
                 val status = org.json.JSONObject().put("playback", info.playback)
                     .put("positionMs", info.position).put("durationMs", info.duration)
-                return respond(socket, status.toString(), type = "application/json")
+                return send(status.toString(), type = "application/json")
             }
-            if (isRemote) { pair(); return respond(socket, workbench()) }
-            onVisit?.invoke()
-            return respond(socket, accountPage())
+            if (isRemote) {
+                if (!head) pair()
+                return send(workbench())
+            }
+            if (!head) onVisit?.invoke()
+            return send(accountPage())
         }
-        if (isState) return respond(socket, "请求无效", "405 Method Not Allowed")
-        if (request[0] != "POST" || fields["transfer-encoding"] != null || fields["origin"]?.let { it != "http://$host" } == true)
-            return respond(socket, "请求无效", "400 Bad Request")
-        val size = fields["content-length"]?.toIntOrNull() ?: return respond(socket, "请求长度无效", "411 Length Required")
+        if (isState || request[0] != "POST") return send("请求方法无效", "405 Method Not Allowed")
+        val source = fields["origin"]
+        if (source != null && !source.equals(origin, true) && !source.equals("null", true)) {
+            return send("请从电视二维码页面提交", "403 Forbidden")
+        }
         val contentType = fields["content-type"].orEmpty()
-        val multipart = contentType.startsWith("multipart/form-data", true)
-        val max = if (isRemote && multipart) MAX_FONT + 65536 else if (isRemote && nodeEngine != null) 3 * 1024 * 1024 else 65536
-        if (size !in 1..max) return respond(socket, "上传内容过大", "413 Payload Too Large")
-        val bodyDeadline = minOf(deadline, SystemClock.elapsedRealtime() + if (size > 64 * 1024) 30_000 else 4000)
-        val body = ByteArray(size)
-        var read = 0
-        while (read < size) {
-            val timeLeft = bodyDeadline - SystemClock.elapsedRealtime()
-            if (timeLeft <= 0L) throw SocketTimeoutException()
-            socket.soTimeout = timeLeft.toInt()
-            val count = input.read(body, read, size - read)
-            if (count < 0) return null
-            read += count
+        val mediaType = contentType.substringBefore(';').trim().lowercase()
+        val multipart = isRemote && mediaType == "multipart/form-data"
+        if (!multipart && mediaType != "application/x-www-form-urlencoded") {
+            return send("请求格式无效", "400 Bad Request")
         }
-        if (SystemClock.elapsedRealtime() >= deadline) return respond(socket, "二维码已过期", "403 Forbidden")
+        val max = if (multipart) MAX_FONT + 65536 else if (isRemote && nodeEngine != null) 3 * 1024 * 1024 else 65536
+        val encoding = fields["transfer-encoding"]
+        val length = fields["content-length"]
+        if (encoding != null && (!encoding.equals("chunked", true) || length != null)) {
+            return send("请求编码无效", "400 Bad Request")
+        }
+        if (encoding == null && length == null) return send("请求长度无效", "411 Length Required")
+        val size = length?.toIntOrNull()
+        if (length != null && (size == null || size <= 0 || !length.all { it in '0'..'9' })) {
+            return send("请求长度无效", "400 Bad Request")
+        }
+        val bodyDeadline = minOf(deadline, SystemClock.elapsedRealtime() + if ((size ?: max) > 65536) 30_000 else 4000)
+        val body = try {
+            readBody(socket, input, size, max, bodyDeadline)
+                ?: return send("上传内容过大", "413 Payload Too Large")
+        } catch (_: IllegalArgumentException) {
+            return send("请求体格式无效", "400 Bad Request")
+        }
+        if (SystemClock.elapsedRealtime() >= deadline) return send("二维码已过期", "403 Forbidden")
         if (isRemote) {
             pair()
             val reply = try {
                 if (multipart) {
-                    val file = parseUpload(body, contentType) ?: return respond(socket, workbench("无法读取上传文件"))
+                    val file = parseUpload(body, contentType) ?: return send(workbench("无法读取上传文件"))
                     PhoneReply(upload(file.field, file.name, file.bytes))
                 } else {
-                    if (contentType.substringBefore(';') != "application/x-www-form-urlencoded") return respond(socket, "请求格式无效", "400 Bad Request")
                     val values = form(body)
                     if (values["action"] == "disconnect") {
-                        try { respond(socket, page("工作台已关闭", "<p>请在电视重新生成二维码后连接。</p>")) }
+                        try { send(page("工作台已关闭", "<p>请在电视重新生成二维码后连接。</p>")) }
                         finally { close() }
                         return null
                     }
@@ -173,11 +202,11 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
                 }
             } catch (_: Exception) { PhoneReply("操作失败，请刷新状态后重试") }
             reply.results?.let { results = it }
-            return respond(socket, workbench(reply.message))
+            return send(workbench(reply.message))
         }
-        if (contentType.substringBefore(';') != "application/x-www-form-urlencoded") return respond(socket, "请求格式无效", "400 Bad Request")
         val account = try {
             val values = form(body)
+            if (values["csrf"] != formToken) return send("请刷新页面后重新提交", "403 Forbidden")
             val address = values.getValue("address").takeIf { it.length <= 2048 } ?: throw IllegalArgumentException()
             val url = HttpsOrigin.normalizeServerAddress(address, allowLanHttp = lanHttpEnabled)
             val name = values.getValue("name").trim()
@@ -187,19 +216,82 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
             val alias = values["alias"].orEmpty().trim()
             require(alias.length <= 80 && alias.none { it.isISOControl() })
             Account(url, name, password, alias)
-        } catch (_: Exception) { return respond(socket, accountPage("地址或用户名无效，请返回修改。")) }
-        respond(socket, page("账号配置", "<p>请在电视上核对服务器和用户名，确认登录。</p>"))
+        } catch (_: Exception) { return send(accountPage("地址或用户名无效，请返回修改。")) }
+        send(page("账号配置", "<p>请在电视上核对服务器和用户名，确认登录。</p>"))
         return account
     }
 
+    // 固定长度和分块上传共用总时限，分块元数据单独限量。
+    private fun readBody(socket: Socket, input: DataInputStream, size: Int?, max: Int, until: Long): ByteArray? {
+        fun checkTime() {
+            val left = until - SystemClock.elapsedRealtime()
+            if (left <= 0) throw SocketTimeoutException()
+            socket.soTimeout = left.toInt()
+        }
+        fun readBytes(buffer: ByteArray, count: Int) {
+            var offset = 0
+            while (offset < count) {
+                checkTime()
+                val read = input.read(buffer, offset, count - offset)
+                if (read < 0) throw java.io.EOFException()
+                offset += read
+            }
+        }
+        if (size != null) {
+            if (size > max) return null
+            return ByteArray(size).also { readBytes(it, size) }
+        }
+        var metadataLeft = 65536
+        fun line(): String {
+            val text = StringBuilder()
+            while (true) {
+                require(metadataLeft-- > 0 && text.length < 4096)
+                checkTime()
+                val c = input.readUnsignedByte().toChar()
+                if (c == '\r') {
+                    checkTime()
+                    require(input.readUnsignedByte() == 10)
+                    return text.toString()
+                }
+                require(c != '\n')
+                text.append(c)
+            }
+        }
+        val body = ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        while (true) {
+            val hex = line().substringBefore(';').trim()
+            require(hex.isNotEmpty() && hex.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' })
+            var remaining = hex.toIntOrNull(16) ?: return null
+            if (remaining > max - body.size()) return null
+            if (remaining == 0) {
+                // 尾部字段不参与来源、授权或请求长度判断。
+                while (true) {
+                    val trailer = line()
+                    if (trailer.isEmpty()) break
+                    require(trailer.indexOf(':') > 0)
+                }
+                require(body.size() > 0)
+                return body.toByteArray()
+            }
+            while (remaining > 0) {
+                val count = minOf(remaining, buffer.size)
+                readBytes(buffer, count)
+                body.write(buffer, 0, count)
+                remaining -= count
+            }
+            require(line().isEmpty())
+        }
+    }
+
     private fun form(body: ByteArray): Map<String, String> = String(body, Charsets.UTF_8).split('&').associate {
-        URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('='), "UTF-8")
+        URLDecoder.decode(it.substringBefore('='), "UTF-8") to URLDecoder.decode(it.substringAfter('=', ""), "UTF-8")
     }
 
     private fun escape(value: String) = value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;")
     private fun page(title: String, body: String) = """<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>
         body{font:16px system-ui,sans-serif;background:#101012;color:#f5f5f7;margin:0 auto;padding:24px;max-width:34rem}h2{margin:0 0 16px}section{background:#1d1d22;border:1px solid rgba(255,255,255,.12);padding:16px;border-radius:14px;margin:16px 0}h3{font-size:17px;margin:0 0 12px}p{line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere}input,select,button{box-sizing:border-box;font:inherit;padding:12px;border-radius:10px;border:0;margin:5px 0;width:100%}input,select{background:#28282f;color:#f5f5f7;border:1px solid rgba(255,255,255,.14)}button,a.button{background:#f2f2f5;color:#101012;font-weight:600;text-align:center;display:block;text-decoration:none;padding:12px;box-sizing:border-box;border-radius:10px}.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}.grid button{height:46px;font-size:14px;padding:6px;background:#28282f;color:#f5f5f7}.muted{color:#a1a1aa}.notice{color:#f5f5f7}a{color:#f5f5f7}progress{width:100%}form{margin:8px 0}</style><h2>${escape(title)}</h2>$body</html>"""
-    private fun accountPage(message: String = "") = page("CovePlayer TV", """<p class="notice">${escape(message)}</p><p>请仅在可信局域网使用。账号和密码通过 HTTP 传输，提交后在电视确认。</p><a class="button" id="open-workbench" style="display:none">打开手机工作台</a><section><h3>添加服务器与账号</h3><form method="post" autocomplete="off"><label>服务器地址<input name="address" required maxlength="2048" placeholder="192.168.1.10:8096"></label><label>用户名<input name="name" required maxlength="256"></label><label>密码<input name="password" type="password" maxlength="1024"></label><label>名称（可选）<input name="alias" maxlength="80" placeholder="默认使用服务器名称"></label><button>发送到电视</button></form></section><script>
+    private fun accountPage(message: String = "") = page("CovePlayer TV", """<p class="notice">${escape(message)}</p><p>请仅在可信局域网使用。账号和密码通过 HTTP 传输，提交后在电视确认。</p><a class="button" id="open-workbench" style="display:none">打开手机工作台</a><section><h3>添加服务器与账号</h3><form method="post" autocomplete="off"><input type="hidden" name="csrf" value="$formToken"><label>服务器地址<input name="address" required maxlength="2048" placeholder="192.168.1.10:8096"></label><label>用户名<input name="name" required maxlength="256"></label><label>密码<input name="password" type="password" maxlength="1024"></label><label>名称（可选）<input name="alias" maxlength="80" placeholder="默认使用服务器名称"></label><button>发送到电视</button></form></section><script>
         const credential = location.hash.slice(1);
         history.replaceState(null, '', '$path');
         if (/^[0-9a-f]{32}$/.test(credential)) {
@@ -282,12 +374,17 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
         return page("CovePlayer TV 工作台", """<p class="muted">已连接 · 闲置 30 分钟后过期</p>${button("disconnect", "结束工作台")}<p class="notice">${escape(message)}</p><section><h3>${escape(info.server)}</h3><p>${escape(info.playback)}</p><progress value="$position" max="${duration.coerceAtLeast(1)}"></progress><p class="muted">${position}s / ${duration}s · <a href="$remotePath">刷新状态</a></p><div class="grid">${button("play", "播放")}${button("pause", "暂停")}${button("stop", "停止")}${button("rewind", "快退")}${button("forward", "快进")}${button("key", "返回", "BACK")}${button("previous", "上一集")}${button("next", "下一集")}</div><form method="post" action="$remotePath"><input name="value" type="number" min="0" max="${duration.coerceAtLeast(1)}" value="$position"><button name="action" value="seek">定位到秒</button></form>${select("version", info.versions, "切换版本")}${select("audio", info.audio, "切换音轨")}${select("subtitle", info.subtitles, "切换字幕")}</section><section><h3>服务器与搜索</h3>${select("account", info.accounts, "切换账号")}<a href="$path">添加服务器与账号</a><form method="post" action="$remotePath"><input name="value" maxlength="256" placeholder="影视名称" required><button name="action" value="search">搜索</button></form>${results.joinToString("") { button("push", it.label, it.value) }}</section><section><h3>遥控器</h3><div class="grid">${listOf("DPAD_UP" to "上", "DPAD_LEFT" to "左", "DPAD_CENTER" to "确认", "DPAD_RIGHT" to "右", "DPAD_DOWN" to "下", "BACK" to "返回").joinToString("") { button("key", it.second, it.first) }}</div><form method="post" action="$remotePath"><input name="value" maxlength="4096" placeholder="输入文字"><button name="action" value="text">发送</button></form></section><section><button id="logs" type="button">下载脱敏播放与崩溃日志</button></section>$migration$subscription<section><h3>应用内代理</h3><form method="post" action="$remotePath" autocomplete="off"><label>可信局域网代理<input name="value" placeholder="http://192.168.1.2:7890" required maxlength="128" autocapitalize="off" spellcheck="false"></label><p class="muted">支持 http://IP:端口 或 socks5://IP:端口。无需账号密码，发送后须在电视确认。</p><button name="action" value="proxy">发送到电视</button></form></section><section><h3>字幕与字体</h3><form method="post" action="$remotePath" enctype="multipart/form-data"><input type="file" name="subtitle" accept=".srt,.vtt,.ass,.ssa" required><button>加载外挂字幕</button></form><form method="post" action="$remotePath" enctype="multipart/form-data"><input type="file" name="font" accept=".ttf,.otf" required><button>上传字体</button></form>${if (files.isEmpty()) "" else "<form method=\"post\" action=\"$remotePath\"><select name=\"value\">$files</select><input name=\"extra\" maxlength=\"100\" placeholder=\"新的字体名称（含扩展名）\"><button name=\"action\" value=\"renameFont\">重命名字体</button><button name=\"action\" value=\"deleteFont\">删除字体</button></form>"}</section>""")
     }
 
-    private fun respond(socket: Socket, content: String, status: String = "200 OK", type: String = "text/html"): Account? {
+    private fun respond(socket: Socket, content: String, status: String = "200 OK", type: String = "text/html",
+                        head: Boolean = false): Account? {
         val bytes = content.toByteArray(Charsets.UTF_8)
         val headers = "HTTP/1.1 $status\r\nContent-Type: $type; charset=utf-8\r\n" +
-            "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n" +
+            "Cache-Control: no-store\r\nReferrer-Policy: same-origin\r\nX-Frame-Options: DENY\r\n" +
             "Content-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
-        socket.getOutputStream().apply { write(headers.toByteArray()); write(bytes); flush() }
+        socket.getOutputStream().apply {
+            write(headers.toByteArray())
+            if (!head) write(bytes)
+            flush()
+        }
         return null
     }
 
