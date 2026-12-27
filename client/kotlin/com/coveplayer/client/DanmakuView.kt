@@ -223,10 +223,24 @@ internal class DanmakuView(
 
     init {
         applyStyle()
-        if (enabled && address.isNotEmpty() && !shortClip()) match()
     }
 
-    private fun shortClip() = video.durationMs in 1 until prefs.getInt("dmMinimum", 0) * 60000L
+    private fun shortClip() = (video.durationMs.takeIf { it > 0 } ?: player.duration) in
+        1 until prefs.getInt("dmMinimum", 0) * 60000L
+
+    private val autoMatch = object : Runnable {
+        var attempts = 0
+        override fun run() {
+            if (!enabled || worker != null) return
+            if (xmlFiles.size == 1 && (prefs.getBoolean("dmLocal", true) || address.isEmpty() || shortClip())) {
+                loadXml(xmlFiles.first().second)
+            } else if (address.isNotEmpty()) {
+                if (prefs.getInt("dmMinimum", 0) > 0 && video.durationMs <= 0 && player.duration <= 0 && attempts++ < 40)
+                    main.postDelayed(this, 250)
+                else match()
+            }
+        }
+    }
 
     private fun applyStyle() {
         paint.textSize = resources.displayMetrics.density * prefs.getInt("dmSize", 20)
@@ -302,6 +316,7 @@ internal class DanmakuView(
     }
 
     fun stop() {
+        main.removeCallbacks(autoMatch)
         filterJob?.interrupt()
         filterJob = null
         worker?.interrupt()
@@ -338,8 +353,7 @@ internal class DanmakuView(
 
     fun localFiles(files: List<Pair<String, () -> java.io.InputStream>>) {
         xmlFiles = files
-        if (enabled && files.size == 1 && (prefs.getBoolean("dmLocal", true) || address.isEmpty() ||
-            shortClip() || original.isEmpty() && worker?.isAlive != true)) loadXml(files.first().second)
+        autoMatch.run()
     }
 
     private fun loadXml(open: () -> java.io.InputStream) {
@@ -406,11 +420,11 @@ internal class DanmakuView(
     }
 
     private fun loadFongmi(title: String) {
-        request({ it.fongmi(title, video) }) { result -> showComments(result) }
+        request({ it.fongmi(title, video) }) { result -> if (result.isEmpty()) fallbackXml("本集没有可用弹幕") else showComments(result) }
     }
 
     private fun loadComments(id: Long, save: (() -> Unit)? = null) {
-        request({ it.comments(id) }) { result -> showComments(result, save) }
+        request({ it.comments(id) }) { result -> if (result.isEmpty() && save == null) fallbackXml("本集没有可用弹幕") else showComments(result, save) }
     }
 
     private fun showComments(result: List<Comment>, save: (() -> Unit)? = null) {

@@ -2410,12 +2410,11 @@ class Browser(
         player = dialog
         browsing.execute {
             val found = local.siblingSubtitles(entry, folder)
-            if (found.isEmpty()) return@execute
             val (xml, subtitles) = found.partition { it.first.endsWith(".xml", true) }
             sidecars.set(subtitles)
             activity.runOnUiThread {
                 if (visible && activeDialog[0]?.isShowing == true && player === activeDialog[0]) {
-                    if (xml.isNotEmpty()) receiveXml?.invoke(xml)
+                    receiveXml?.invoke(xml)
                     if (subtitles.isEmpty()) return@runOnUiThread
                     android.widget.Toast.makeText(activity,
                         "发现 ${subtitles.size} 条同目录字幕，可在「字幕」中切换", android.widget.Toast.LENGTH_SHORT).show()
@@ -3239,32 +3238,37 @@ class Browser(
 
     internal fun remembered(video: Video) = prefs.choice(video)
 
-    internal fun configureTracks(video: Video, choice: PlaybackChoice, update: (PlaybackChoice) -> Unit) {
+    internal fun rememberChoice(video: Video, choice: PlaybackChoice) = prefs.saveChoice(video, choice)
+
+    internal fun configureTracks(video: Video, choice: PlaybackChoice, update: (PlaybackChoice) -> Unit,
+                                 back: (() -> Unit)? = null) {
         val version = video.sources.find { it.id == choice.source } ?: video.sources.firstOrNull()
             ?: return information("音轨与字幕", "没有可用的媒体版本")
         fun select(title: String, tracks: List<com.coveplayer.core.Track>, selected: Int?, set: (Int?) -> PlaybackChoice) {
             val rows = listOf(null to "默认") + (if (title == "音轨") emptyList() else listOf(-1 to "关闭")) +
                 tracks.map { it.index to it.label }
-            choices(title, rows.map { (index, label) ->
+            panel(title, rows.map { (index, label) ->
                 (if (index == selected) "✓  $label" else label) to {
                     val next = set(index).copy(source = version.id)
                     update(next)
-                    configureTracks(video, next, update)
+                    configureTracks(video, next, update, back)
                 }
-            })
+            }, back = { configureTracks(video, choice, update, back) })
         }
-        choices("音轨与字幕 · ${version.name}", listOf(
+        panel("音轨与字幕 · ${version.name}", listOf(
             "音轨" to { select("音轨", version.audio, choice.audio) { choice.copy(audio = it) } },
-            "主字幕" to { select("主字幕", version.subtitles, choice.subtitle) { choice.copy(subtitle = it) } },
+            "主字幕" to { select("主字幕", version.subtitles, choice.subtitle) { index ->
+                choice.copy(subtitle = index, secondary = choice.secondary?.takeUnless { it >= 0 && it == index })
+            } },
             "次字幕" to { select("次字幕", version.subtitles.filter { it.codec.lowercase() in textCodecs && it.index != choice.subtitle }, choice.secondary) {
                 choice.copy(secondary = it)
             } }
-        ))
+        ), back = back)
     }
 
     internal fun playDetail(current: Library, video: Video, source: String?, audio: Int? = null,
-                            subtitle: Int? = null, secondarySubtitle: Int? = null) {
-        val explicit = source?.let { PlaybackChoice(it, audio, subtitle, secondarySubtitle) }
+                            subtitle: Int? = null, secondarySubtitle: Int? = null, automatic: Boolean = false) {
+        val explicit = if (automatic) PlaybackChoice() else source?.let { PlaybackChoice(it, audio, subtitle, secondarySubtitle) }
         if (video.id == current.item?.id) {
             val choice = explicit ?: remembered(video)
             if (explicit != null) prefs.saveChoice(video, explicit)
@@ -3321,8 +3325,16 @@ class Browser(
             var selected = remembered(target)
             fun menu() {
                 choices("选择版本 · ${target.title}", listOf(
-                    "播放" to { playDetail(current, target, selected.source, selected.audio, selected.subtitle, selected.secondary) },
-                    "音轨与字幕" to { configureTracks(target, selected) { selected = it; prefs.saveChoice(target, it) } },
+                    "播放" to { playDetail(current, target, selected.source, selected.audio, selected.subtitle, selected.secondary, automatic = selected.source == null) },
+                    "自动选版" to {
+                        selected = PlaybackChoice()
+                        prefs.saveChoice(target, selected)
+                        menu()
+                    },
+                    "音轨与字幕" to { configureTracks(target, selected, {
+                        selected = it
+                        prefs.saveChoice(target, it)
+                    }, ::menu) },
                     "筛选全部资源" to { submit("正在匹配…", { resources(current, target) }) { rows ->
                         filterResources(rows) { launchResource(current, target, it) }
                     } }
@@ -4019,12 +4031,12 @@ class Browser(
             if (item.series && current.videos.isNotEmpty()) {
                 val next = current.videos.firstOrNull { it.positionMs > 0 }
                     ?: current.videos.firstOrNull { !it.played } ?: current.videos.first()
-                options.add("选择版本" to { episodeVersions(current, current.videos.getOrNull(current.focus) ?: next) })
                 options.add("播放 / 续播" to {
                     readMedia("正在读取续播记录…", {
                         current.cache.Read().browse(Query(resume = true)).videos.firstOrNull { it.seriesId == item.id } ?: next
                     }) { episode(current, it.id) }
                 })
+                options.add("选择版本" to { episodeVersions(current, current.videos.getOrNull(current.focus) ?: next) })
             }
             if (series != null) options.add("选择季" to {
                 readMedia("正在读取季…", { current.cache.Read().folders(series) }) { seasons ->
@@ -4451,7 +4463,7 @@ class Browser(
                                 if (visible) offerNext(next?.id, next?.title, autoCountdown = autoNext)
                             }
                         }
-                        else -> if (current.item?.id == item.id) {
+                        else -> if (!privatePlayback && current.item?.id == item.id) {
                             val updated = item.copy(positionMs = if (ended) 0 else at, played = ended || item.played)
                             val next = Library(server, current.images, current.query, current.page, updated, current.resume, current.cache)
                             next.restore(current.place())

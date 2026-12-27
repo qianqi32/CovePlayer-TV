@@ -90,7 +90,12 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
     var resources by remember(library, candidate.id) { mutableStateOf(emptyList<DetailSource>()) }
     val sourceId = selection.source
     val version = target.sources.find { it.id == sourceId } ?: target.sources.firstOrNull()
-    fun choose(value: PlaybackChoice) { selection = value }
+    var picked by remember(library, candidate.id) { mutableStateOf(false) }
+    fun choose(value: PlaybackChoice) {
+        picked = true
+        selection = value
+        browser.rememberChoice(target, value)
+    }
     fun selectResource(row: DetailSource) {
         if (row.account == library.server.account.deviceId) choose(PlaybackChoice(row.version.id))
         else browser.launchResource(library, target, row)
@@ -122,7 +127,7 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                 library.cache.Read().details(candidate.id)
             }
             target = details
-            if (selection.source == null) selection = browser.remembered(details)
+            if (!picked) selection = browser.remembered(details)
             val account = library.server.account
             resources = details.sources.map { DetailSource(account.deviceId, account.displayName, details, it) }
             resources = kotlinx.coroutines.runInterruptible(Dispatchers.IO) { browser.resources(library, details) }
@@ -270,7 +275,7 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                                 subtitle = subtitle,
                                 progress = progressFraction,
                                 modifier = Modifier.focusRequester(primary)
-                            ) { browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary) }
+                            ) { browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary, automatic = picked && sourceId == null) }
                         } else {
                             TvButton("暂无剧集 · 返回", Modifier.focusRequester(primary), variant = TvButtonVariant.Primary, click = browser::back)
                         }
@@ -304,7 +309,7 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
 
                 if (series != null) Episodes(
                     library, item, series, current, browser, loader, { focusedEpisode = it }, { episode ->
-                        if (episode.id == target.id) browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary)
+                        if (episode.id == target.id) browser.playDetail(library, target, sourceId, selection.audio, selection.subtitle, selection.secondary, automatic = picked && sourceId == null)
                         else browser.playDetail(library, episode, null)
                     },
                     Modifier.area("选集"), restore == "选集"

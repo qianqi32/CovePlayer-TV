@@ -353,7 +353,8 @@ internal fun Activity.showPlayer(
     val root = FrameLayout(dialog.context)
     root.addView(view)
     val danmaku = DanmakuView(dialog.context, player, video, prefs, choices, prompt, information)
-    registerXml?.invoke { if (!released) danmaku.localFiles(it) }
+    if (registerXml == null) danmaku.localFiles(emptyList())
+    else registerXml { if (!released) danmaku.localFiles(it) }
     root.addView(danmaku)
     root.addView(timeline.overlay)
     root.addView(second.overlay, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.TOP))
