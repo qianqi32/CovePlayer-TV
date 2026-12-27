@@ -7,6 +7,10 @@ import android.widget.*
 import com.coveplayer.core.Server
 import com.coveplayer.core.Video
 
+internal interface LocalPosterPresenter {
+    fun poster(view: ImageView, url: String?)
+}
+
 internal interface AggregatePresenter {
     fun presentAggregate(title: String, rows: List<AggregateCard>, scale: Double)
 }
@@ -50,6 +54,7 @@ internal class AggregateGrid(context: Context, title: String, rows: List<Aggrega
             body.addView(caption, -1, -2)
         }
         fun recycle() {
+            (context as? LocalPosterPresenter)?.poster(cover, null)
             artwork?.clear(cover)
             artwork = null
         }
@@ -58,7 +63,9 @@ internal class AggregateGrid(context: Context, title: String, rows: List<Aggrega
             recycle()
             val v = row.video
             val url = v?.background?.ifBlank { null } ?: v?.poster.orEmpty()
-            if (url.isNotBlank() && row.server != null) {
+            if (row.server == null && v != null) {
+                (context as? LocalPosterPresenter)?.poster(cover, v.poster.ifBlank { url })
+            } else if (url.isNotBlank() && row.server != null) {
                 artwork = images.getOrPut(row.server) { PlayerArtwork(row.server) }
                 artwork?.load(cover, url, dp(260))
             }
@@ -87,12 +94,13 @@ internal class AggregateGrid(context: Context, title: String, rows: List<Aggrega
         grid.verticalSpacing = dp(12)
         grid.selector = TvDesign.roundedRect(TvDesign.SURFACE_GLASS, dp(10).toFloat(), dp(2).coerceAtLeast(1), TvDesign.OUTLINE_FOCUSED)
         grid.setRecyclerListener { (it as? Cell)?.recycle() }
+        val height = if (rows.any { it.server == null && it.video != null }) 220 else 100
         grid.adapter = object : BaseAdapter() {
             override fun getCount() = rows.size
             override fun getItem(position: Int) = rows[position]
             override fun getItemId(position: Int) = position.toLong()
             override fun getView(position: Int, recycled: View?, parent: ViewGroup): View {
-                val cell = recycled as? Cell ?: Cell(context, dp((100 * scale).toInt()))
+                val cell = recycled as? Cell ?: Cell(context, dp((height * scale).toInt()))
                 cell.bind(getItem(position))
                 return cell
             }

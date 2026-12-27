@@ -19,7 +19,14 @@ import com.squareup.picasso.OkHttp3Downloader
 import com.squareup.picasso.Picasso
 import okhttp3.Cache
 
-class MainActivity : Activity() {
+class MainActivity : Activity(), LocalPosterPresenter {
+    override fun poster(view: android.widget.ImageView, url: String?) {
+        val loader = Picasso.get()
+        loader.cancelRequest(view)
+        view.setImageDrawable(null)
+        if (!url.isNullOrBlank()) loader.load(url).fit().centerCrop().into(view)
+    }
+
     private lateinit var browser: Browser
     private var current: Library? = null
     private lateinit var status: TextView

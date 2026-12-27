@@ -29,6 +29,7 @@ internal object TvDialogs {
         side: Boolean = false,
         reduceEffects: Boolean = false,
         description: String? = null,
+        status: TextView? = null,
         qr: ImageView? = null,
         countdown: (() -> Unit)? = null,
         focusIndex: Int? = null,
@@ -43,6 +44,7 @@ internal object TvDialogs {
         reduceEffects = reduceEffects,
         description = description,
         input = null,
+        status = status,
         qr = qr,
         countdown = countdown,
         focusIndex = focusIndex,
@@ -146,6 +148,7 @@ internal object TvDialogs {
         reduceEffects: Boolean,
         description: String?,
         input: EditText?,
+        status: TextView? = null,
         qr: ImageView?,
         countdown: (() -> Unit)?,
         focusIndex: Int?,
@@ -231,6 +234,7 @@ internal object TvDialogs {
             contentBody.addView(infoView, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
         }
 
+        if (status != null) contentBody.addView(status, -1, -2)
         if (qr != null) {
             val qrCard = LinearLayout(activity).apply {
                 gravity = Gravity.CENTER

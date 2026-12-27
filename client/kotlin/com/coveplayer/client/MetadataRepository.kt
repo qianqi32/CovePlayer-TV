@@ -66,11 +66,11 @@ private class MetadataDatabase(context: Context) : SQLiteOpenHelper(context, "me
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
 }
 
-internal class MetadataRepository(context: Context, private val account: Account) {
+internal class MetadataRepository(context: Context, private val account: Account?) {
     private val app = context.applicationContext
     private val services = CoveServices.get(app)
-    private val prefs get() = PlaybackDatabase.get(app).preferences("tracks-${account.deviceId}")
-    private val scope = PlaybackDatabase.scope(account)
+    private val prefs get() = PlaybackDatabase.get(app).preferences(account?.let { "tracks-${it.deviceId}" } ?: "localMedia")
+    private val scope = account?.let { PlaybackDatabase.scope(it) }.orEmpty()
 
     companion object {
         private val client = http.newBuilder().callTimeout(5, TimeUnit.SECONDS).build()
@@ -124,6 +124,7 @@ internal class MetadataRepository(context: Context, private val account: Account
         }
         for (source in sources) {
             if (Thread.currentThread().isInterrupted) return null
+            val account = checkNotNull(account)
             val args = arrayOf(account.deviceId, scope, item.id, source.name)
             val cached = runCatching {
                 db.readableDatabase.rawQuery("SELECT saved,payload FROM metadata WHERE owner=? AND scope=? AND media=? AND source=?", args)
@@ -219,20 +220,50 @@ internal class MetadataRepository(context: Context, private val account: Account
         else rows.firstOrNull { year(it).take(4) == wantedYear }
     }
 
-    private fun tmdb(item: Video, settings: SharedPreferences): MetadataResult? {
+    private fun tmdbRequest(path: String, settings: SharedPreferences): JSONObject? {
         val stored = settings.getString("tmdbToken", services.tmdbToken) ?: return null
         val token = if (settings.getBoolean("tmdbEncrypted", false)) TokenKey.decrypt("tmdb", stored) else stored
+        return JSONObject(fetch(get("https://api.themoviedb.org/3$path")
+            .header("Authorization", "Bearer $token").build()))
+    }
+
+    fun searchTitles(term: String, series: Boolean): List<Pair<Int, String>> {
+        val kind = if (series) "tv" else "movie"
+        val results = tmdbRequest("/search/$kind?query=${term.encoded()}&language=zh-CN", prefs)
+            ?: throw ServerError("请先配置 TMDB")
+        return results.getJSONArray("results").objects().map { row ->
+            val name = row.field(if (series) "name" else "title")
+            val year = row.field(if (series) "first_air_date" else "release_date").take(4)
+            row.getInt("id") to "$name · $year"
+        }.toList()
+    }
+
+    fun scrape(item: Video): JSONObject? {
+        var id = 0
+        var background = ""
+        val result = tmdb(item, prefs) { row ->
+            id = row.getInt("id")
+            background = row.field("backdrop_path").takeIf { it.startsWith("/") }
+                ?.let { "https://image.tmdb.org/t/p/w1280$it" }.orEmpty()
+        } ?: return null
+        return result.json().put("tmdb", id).put("background", background).put("year", result.date.take(4))
+    }
+
+    fun season(id: Int, number: Int): Map<Int, String> =
+        tmdbRequest("/tv/$id/season/$number?language=zh-CN", prefs)?.getJSONArray("episodes")?.objects()
+            ?.associate { it.getInt("episode_number") to it.field("name") }.orEmpty()
+
+    private fun tmdb(item: Video, settings: SharedPreferences, onResult: ((JSONObject) -> Unit)? = null): MetadataResult? {
         val kind = if (item.series) "tv" else "movie"
-        fun request(path: String) = JSONObject(fetch(get("https://api.themoviedb.org/3${path}")
-            .header("Authorization", "Bearer ${token}").build()))
         val id = item.tmdbId.takeIf { it > 0 } ?: run {
-            val rows = request("/search/${kind}?query=${item.title.encoded()}&language=zh-CN").optJSONArray("results") ?: return null
+            val rows = tmdbRequest("/search/${kind}?query=${item.title.encoded()}&language=zh-CN", settings)?.optJSONArray("results") ?: return null
             val match = matches(item, rows.objects(), { row ->
                 listOf("name", "title", "original_name", "original_title").any { row.field(it).equals(item.title, true) }
             }, { it.field(if (item.series) "first_air_date" else "release_date") }) ?: return null
             match.optInt("id").takeIf { it > 0 } ?: return null
         }
-        val row = request("/${kind}/${id}?language=zh-CN&append_to_response=credits")
+        val row = tmdbRequest("/$kind/$id?language=zh-CN&append_to_response=credits", settings) ?: return null
+        onResult?.invoke(row)
         return decode(MetadataSource.TMDB, JSONObject()
             .put("title", row.field(if (item.series) "name" else "title"))
             .put("overview", row.field("overview")).put("rating", row.opt("vote_average"))

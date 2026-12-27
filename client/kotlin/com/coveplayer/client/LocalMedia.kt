@@ -210,18 +210,33 @@ internal class LocalMedia(private val activity: Activity) {
         save("folders", list("folders").filter { it.key != folder.key })
     }
 
-    fun children(folder: Entry): List<Entry> {
+    fun readAsset(entry: Entry): ByteArray = when (entry.uri.scheme) {
+        "smb" -> smb(entry).openSubtitleBytes(entry.uri)
+        "file", "content" -> resolver.openInputStream(entry.uri)?.use(::readSubtitleBytes) ?: throw ServerError("文件不可读")
+        else -> webDav(entry).openSubtitleBytes(entry.uri)
+    }
+
+    fun children(folder: Entry, scraping: Boolean = false): List<Entry> {
+        fun accept(name: String) = isVideoFile(name) || scraping && name.substringAfterLast('.').lowercase() in
+            listOf("nfo", "jpg", "jpeg", "png", "webp")
         if (folder.uri.scheme == "file") {
             val directory = java.io.File(folder.uri.path.orEmpty())
             if (!directory.isDirectory) throw ServerError("无法打开本机目录")
             BluRayMedia.directory(directory)?.let { bdmv ->
                 val entries = bluRayEntries(BluRayMedia.titles(bdmv), BluRayMedia.clips(bdmv))
-                if (entries.isNotEmpty()) return entries
+                if (entries.isNotEmpty()) {
+                    if (!scraping) return entries
+                    return entries + directory.listFiles().orEmpty().filter {
+                        it.isFile && it.canonicalFile.parentFile == directory.canonicalFile && accept(it.name) && !isVideoFile(it.name)
+                    }.map { Entry(Uri.fromFile(it), it.name) }
+                }
             }
-            return directory.listFiles().orEmpty().mapNotNull { file ->
+            val files = directory.listFiles() ?: if (scraping) throw ServerError("目录不可读") else return emptyList()
+            return files.mapNotNull { file ->
                 if (file.name.startsWith('.') || !file.canRead()) return@mapNotNull null
                 val isFolder = file.isDirectory
-                if (!isFolder && !isVideoFile(file.name)) return@mapNotNull null
+                if (scraping && file.canonicalFile.parentFile != directory.canonicalFile) return@mapNotNull null
+                if (!isFolder && !accept(file.name)) return@mapNotNull null
                 Entry(Uri.fromFile(file), file.name, isFolder)
             }.sortedWith(compareBy({ !it.folder }, { it.name.lowercase() }))
         }
@@ -229,8 +244,8 @@ internal class LocalMedia(private val activity: Activity) {
             val entries = remoteBluRay(folder).entries(folder)
             if (entries.isNotEmpty()) return entries
         }
-        if (folder.uri.scheme == "smb") return smb(folder).list(folder)
-        if (folder.source.isNotEmpty()) return webDav(folder).list(folder)
+        if (folder.uri.scheme == "smb") return smb(folder).list(folder, ::accept)
+        if (folder.source.isNotEmpty()) return webDav(folder).list(folder, ::accept)
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(folder.uri, DocumentsContract.getDocumentId(folder.uri))
         val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, OpenableColumns.DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE)
@@ -241,7 +256,7 @@ internal class LocalMedia(private val activity: Activity) {
                 val mime = it.getString(2).orEmpty()
                 val directory = mime == DocumentsContract.Document.MIME_TYPE_DIR
                 val name = it.getString(1) ?: continue
-                if (!directory && !mime.startsWith("video/") && !isVideoFile(name)) continue
+                if (!directory && !mime.startsWith("video/") && !accept(name)) continue
                 result.add(Entry(DocumentsContract.buildDocumentUriUsingTree(uri, it.getString(0)), name, directory))
             }
         }

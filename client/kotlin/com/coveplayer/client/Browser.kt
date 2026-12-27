@@ -300,6 +300,7 @@ class Browser(
         if (destroy) castSender?.close() else castSender?.cancelPending()
         closePhone()
         transfer?.close()
+        activeScan?.cancelled = true
         stopDlna()
         if (loading != null) render(library, "")
         cancelNavigation()
@@ -698,7 +699,7 @@ class Browser(
     private fun panel(title: String, options: List<Pair<String, () -> Unit>>,
                       description: String? = null, input: EditText? = null, countdown: (() -> Unit)? = null,
                       qr: android.widget.ImageView? = null, onDismiss: (() -> Unit)? = null,
-                      back: (() -> Unit)? = null, focusIndex: Int? = null) {
+                      back: (() -> Unit)? = null, focusIndex: Int? = null, status: TextView? = null) {
         remoteInput = input
         val side = player?.isShowing == true
         val floating = menu as? PlayerMenu
@@ -746,6 +747,7 @@ class Browser(
                 side = side || fullScreenSearch && title in setOf("分类", "排序", "筛选", "年份", "类型", "多源元数据来源"),
                 reduceEffects = reduceEffects,
                 description = description,
+                status = status,
                 qr = qr,
                 countdown = countdown,
                 focusIndex = focusIndex,
@@ -1970,18 +1972,190 @@ class Browser(
                     }
                 }
                 panel("Wi-Fi 传片 · 配对码 ${server.code}", listOf("结束接收并查看文件" to ::inbox, "关闭" to {}),
-                    description = server.url, qr = qr, onDismiss = {
+                    description = server.url, status = status, qr = qr, onDismiss = {
                         status.removeCallbacks(update)
                         if (transfer === server) transfer = null
                         server.close()
                     })
-                (qr.parent.parent as android.widget.LinearLayout).addView(status, 1)
                 update.run()
                 kotlin.concurrent.thread(name = "WifiTransfer") { server.serve() }
             }
             if (addresses.size == 1) open(addresses.first())
             else choices("选择电视地址", addresses.map { ip -> ip.hostAddress.orEmpty() to { open(ip) } })
         }
+    }
+
+    private var activeScan: LibraryScan? = null
+    private val scraped by lazy { ScrapedLibraryStore(activity) }
+
+    private fun scrapedLibraries() {
+        submit("正在读取媒体库…", { scraped.roots() }) { roots ->
+            val actions = mutableListOf<Pair<String, () -> Unit>>()
+            actions.add("添加刮削目录" to {
+                val inbox = LocalMedia.Entry(Uri.fromFile(received), "Wi-Fi 接收目录", true)
+                val folders = local.storageRoots() + local.list("folders") + inbox
+                panel("选择目录 · 打开后可选子目录", folders.map { folder ->
+                    "${folder.uri.scheme} · ${folder.name}" to {
+                        if (folder === inbox) scanLibrary(inbox) else openDirectory(folder)
+                    }
+                }, back = ::scrapedLibraries)
+            })
+            for ((root, status) in roots) actions.add("${root.name} · $status" to { libraryMenu(root) })
+            panel("我的刮削媒体库", actions, back = ::localMedia)
+        }
+    }
+
+    private fun libraryMenu(root: LocalMedia.Entry) {
+        panel(root.name, listOf(
+            "海报墙" to { scrapedWall(root) },
+            "匹配管理与纠错" to { scrapedWall(root, true) },
+            "增量重扫" to { scanLibrary(root) }
+        ), back = ::scrapedLibraries)
+    }
+
+    private fun scanLibrary(root: LocalMedia.Entry) {
+        if (activeScan != null) return information("媒体库", "请等待当前扫描结束")
+        if (root.uri == Uri.fromFile(received)) received.mkdirs()
+        val scan = LibraryScan(scraped, local, MetadataRepository(activity, library?.server?.account),
+            activity.cacheDir.resolve("scraped-art"), root)
+        activeScan = scan
+        var progressDialog: Dialog? = null
+        fun showProgress() {
+            val text = TextView(activity).apply { setTextColor(TvDesign.TEXT); maxLines = 3 }
+            val update = object : Runnable {
+                override fun run() {
+                    text.text = scan.progress
+                    text.postDelayed(this, 400)
+                }
+            }
+            val cancel = { scan.cancelled = true }
+            panel("扫描 · ${root.name}", listOf(
+                (if (scan.paused) "继续" else "暂停") to { scan.paused = !scan.paused; showProgress() },
+                "取消扫描" to cancel
+            ), status = text, onDismiss = { text.removeCallbacks(update) }, back = cancel)
+            progressDialog = menu
+            update.run()
+        }
+        showProgress()
+        kotlin.concurrent.thread(name = "LibraryScan") {
+            val result = try { scan.scan() } catch (_: Exception) { "扫描失败，请检查存储空间和目录权限" }
+            activity.runOnUiThread {
+                activeScan = null
+                if (!visible || scan.cancelled || progressDialog !== menu) return@runOnUiThread
+                progressDialog?.dismiss()
+                panel(root.name, listOf("海报墙" to { scrapedWall(root) }, "匹配管理与纠错" to { scrapedWall(root, true) }),
+                    description = result, back = ::scrapedLibraries)
+            }
+        }
+    }
+
+    private fun scrapedWall(root: LocalMedia.Entry, manage: Boolean = false) {
+        submit("读取作品…", { scraped.files(root.key) }) { files ->
+            val back = { libraryMenu(root) }
+            if (files.isEmpty()) return@submit panel(root.name, listOf("重新扫描" to { scanLibrary(root) }), "暂无媒体", back = back)
+            if (manage) {
+                val ordered = files.sortedBy { !it.data.has("issue") || it.data.optBoolean("ignored") }
+                fun page(start: Int) {
+                    val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    for (row in ordered.drop(start).take(30)) {
+                        val state = if (row.data.optBoolean("ignored")) "已忽略" else row.data.optString("issue", row.label)
+                        actions.add("$state · ${row.file.name}" to { correctFile(root, row) { page(start) } })
+                    }
+                    if (start > 0) actions.add("上一页" to { page(start - 30) })
+                    if (ordered.size > start + 30) actions.add("下一页" to { page(start + 30) })
+                    panel("匹配管理与纠错", actions, back = back)
+                }
+                return@submit page(0)
+            }
+            val works = files.filterNot { it.data.optBoolean("ignored") }.groupBy { it.work }
+            val cards = works.values.map { group ->
+                val row = group.first()
+                val data = row.data
+                val video = local.video(row.file, 0, null).copy(title = row.title, poster = data.optString("poster"),
+                    background = data.optString("background"), logo = data.optString("logo"), series = row.episode > 0,
+                    year = data.optString("year"), overview = data.optString("overview"))
+                val label = if (video.series) "${group.distinctBy { it.season to it.episode }.size} 集" else "${group.size} 个版本"
+                AggregateCard("${video.year}  $label", null, video) { scrapedDetail(root, group) }
+            }
+            if (cards.isEmpty()) return@submit information(root.name, "全部文件已忽略")
+            if (activity is AggregatePresenter) return@submit activity.presentAggregate(root.name, cards, cardScale)
+            val grid = AggregateGrid(activity, root.name, cards, cardScale)
+            menu = grid
+            grid.setOnDismissListener { if (menu === grid) menu = null }
+            grid.show()
+        }
+    }
+
+    private fun scrapedDetail(root: LocalMedia.Entry, group: List<ScrapedFile>) {
+        val row = group.first()
+        val data = row.data
+        val cast = data.optJSONArray("people")
+        val people = if (cast == null) "" else (0 until cast.length()).joinToString("、") { cast.getString(it) }
+        val detail = listOf(data.optString("year"), data.optString("genres"), data.optString("overview"), people)
+            .filter { it.isNotBlank() }.joinToString("\n\n")
+        val restore = { scrapedDetail(root, group) }
+        fun versions(rows: List<ScrapedFile>, back: () -> Unit) {
+            panel(rows.first().label, rows.map { item ->
+                val at = local.position(item.file)
+                val play = if (at > 0) "续播 ${at / 60000} 分钟" else "播放"
+                "$play · ${item.data.optString("quality")} · ${item.file.name}" to {
+                    playLocal(item.file, folder = item.folder, restore = restore)
+                }
+            } + listOf("加入播放队列" to {
+                panel("选择版本", rows.map { item -> item.file.name to {
+                    local.save("queue", local.list("queue") + item.file)
+                    restore()
+                } }, back = back)
+            }), description = detail, back = back)
+        }
+        if (row.episode == 0) return versions(group) { scrapedWall(root) }
+        val seasons = group.groupBy { it.season }.toSortedMap()
+        panel(row.title, seasons.map { (number, files) ->
+            val episodes = files.groupBy { it.episode }.toSortedMap()
+            "第 $number 季 · ${episodes.size} 集" to {
+                fun showSeason() {
+                    val actions = episodes.values.map { rows ->
+                        "${rows.first().label} · ${rows.size} 个版本" to { versions(rows, ::showSeason) }
+                    }
+                    panel("${row.title} · 第 $number 季", actions + listOf("本季加入播放队列" to {
+                        local.save("queue", local.list("queue") + episodes.values.map { it.first().file })
+                        restore()
+                    }), back = restore)
+                }
+                showSeason()
+            }
+        }, description = detail, back = { scrapedWall(root) })
+    }
+
+    private fun correctFile(root: LocalMedia.Entry, row: ScrapedFile, back: () -> Unit) {
+        val repo = MetadataRepository(activity, library?.server?.account)
+        fun save(changes: JSONObject) {
+            submit("保存匹配…", { scraped.correct(row, changes) }) { scrapedWall(root, true) }
+        }
+        fun search(series: Boolean) = prompt("输入片名", false) { term ->
+            submit("正在搜索 TMDB…", { repo.searchTitles(term, series) }) { matches ->
+                if (matches.isEmpty()) return@submit information("TMDB", "无匹配结果")
+                panel("选择作品", matches.map { (id, title) -> title to {
+                    submit("读取元数据…", { repo.scrape(local.video(row.file, 0, null).copy(tmdbId = id, series = series)) }) { data ->
+                        if (data == null) information("TMDB", "未能读取作品") else {
+                            data.put("season", if (series) row.season.coerceAtLeast(1) else 0)
+                            data.put("episode", if (series) row.episode.coerceAtLeast(1) else 0)
+                            save(data.put("ignored", false))
+                        }
+                    }
+                } }, back = back)
+            }
+        }
+        val ignored = row.data.optBoolean("ignored")
+        panel(row.file.name, listOf(
+            "搜索 TMDB 电影" to { search(false) }, "搜索 TMDB 剧集" to { search(true) },
+            "修改季集号" to { prompt("输入季集号，如 S02E03", false) { value ->
+                val parsed = scrapeTitle("$value.mkv")
+                if (parsed.episode == 0) information("季集号", "请输入 S02E03 格式")
+                else save(JSONObject().put("season", parsed.season).put("episode", parsed.episode).put("episodeName", ""))
+            } },
+            (if (ignored) "恢复显示" else "忽略文件") to { save(JSONObject().put("ignored", !ignored)) }
+        ), back = back)
     }
 
     private fun inbox() {
@@ -2005,11 +2179,12 @@ class Browser(
             } })
             choices(file.name, actions)
         } }
-        choices("Wi-Fi 接收目录", listOf("开始接收" to ::wifiTransfer) + rows)
+        choices("Wi-Fi 接收目录", listOf("开始接收" to ::wifiTransfer, "加入刮削媒体库" to { scanLibrary(folder) }) + rows)
     }
 
     fun localMedia() {
         val options = mutableListOf<Pair<String, () -> Unit>>()
+        options.add("我的刮削媒体库（海报墙）" to ::scrapedLibraries)
         options.add("Wi-Fi 传片" to ::wifiTransfer)
         options.add("Wi-Fi 接收目录" to ::inbox)
         options.add("打开视频" to { pickVideo(false) })
@@ -2077,6 +2252,7 @@ class Browser(
         val options = mutableListOf<Pair<String, () -> Unit>>()
         fun page(start: Int, focus: Int = 0) = localList(title, entries, start, folder, parent, focus)
         if (parent != null) options.add("上级目录" to parent)
+        if (folder != null) options.add("将此目录加入刮削媒体库" to { scanLibrary(folder) })
         for (entry in entries.drop(offset).take(30)) {
             val index = options.size
             val restore = { page(offset, index) }
@@ -3472,6 +3648,10 @@ class Browser(
         val cache = activity.cacheDir
         val categories = linkedMapOf<String, Pair<java.io.File, () -> Unit>>(
             "海报图片" to (cache.resolve("poster-images") to { checkNotNull(clearPosters).invoke() }),
+            "刮削图片" to (cache.resolve("scraped-art") to {
+                if (activeScan != null) throw ServerError("刮削进行中，请稍后再清理")
+                cache.resolve("scraped-art").listFiles()?.forEach { if (!it.delete()) throw ServerError("部分图片清理失败") }
+            }),
             "媒体列表与详情" to (cache.resolve("media-v1.db") to { current.cache.clearAll() }),
             "第三方元数据" to (activity.getDatabasePath("metadata-v1.db") to { MetadataRepository.clearAll(activity) }),
             "AI 字幕翻译" to (activity.getDatabasePath("translations.db") to {
