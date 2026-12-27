@@ -40,6 +40,7 @@ internal object ProfileBackup {
             "Anime4K A · 画质", "Anime4K B · 画质", "Anime4K C · 画质", "FSR 1.0", "自适应锐化"),
         "mpvDecoder" to nativeDecoderModes, "mdkDecoder" to nativeDecoderModes,
         "kernel" to setOf(AUTO, EXO, "MPV", "MDK"),
+        "exoSurface" to setOf(SURFACE_VIEW, TEXTURE_VIEW),
         "videoDecoder" to decoderModes, "audioDecoder" to decoderModes,
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),

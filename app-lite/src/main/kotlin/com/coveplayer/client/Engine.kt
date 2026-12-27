@@ -31,6 +31,7 @@ fun needsBaselineAvc(): Boolean {
     return true
 }
 
+internal val texturePlayerLayout = com.coveplayer.tv.lite.R.layout.player_texture
 internal const val supportsSoftwareAudio = false
 internal fun prefetchDiscardTrack() = androidx.media3.extractor.DummyTrackOutput()
 internal fun bluRayTsExtractor(clock: androidx.media3.common.util.TimestampAdjuster, languages: Map<Int, String>) =

@@ -51,7 +51,8 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
         lowMemory -> 18_000
         else -> null
     }
-    private val tunnelRequested = !forceSoftware && decoderPrefs.getBoolean("audioPassthrough", false)
+    private val texture = decoderPrefs.getString("exoSurface", null) == TEXTURE_VIEW
+    private val tunnelRequested = !texture && !forceSoftware && decoderPrefs.getBoolean("audioPassthrough", false)
     // 隧道播放需要编码音频输出设备。功放或 HDMI 断开时直接退回普通解码，
     // 避免 ExoPlayer 继续向不存在的隧道输出提交音频轨道。
     private var tunnelFailed = false
@@ -107,7 +108,9 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
             .map { it / 1000 }
     }.orEmpty()
     private val titleDuration = segmentOffsets.lastOrNull()?.takeIf { it > 0 }
-    override val view = PlayerView(context).apply {
+    override val view = (if (texture) {
+        android.view.LayoutInflater.from(context).inflate(texturePlayerLayout, null) as PlayerView
+    } else PlayerView(context)).apply {
         useController = false
         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
     }
@@ -174,6 +177,7 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
             .setMediaSourceFactory(mediaSources(data, stream.dolbyVisionBaseLayer))
             .setAudioAttributes(audioAttrs, true)
             .build()
+        TvDiagnostics.record("Exo 渲染视图 · ${view.videoSurfaceView?.javaClass?.simpleName}")
         view.player = player
     }
 
@@ -184,24 +188,50 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
     private val frameSurface = object : android.view.SurfaceHolder.Callback {
         override fun surfaceCreated(holder: android.view.SurfaceHolder) { lastFrames = -1 }
         override fun surfaceChanged(holder: android.view.SurfaceHolder, format: Int, width: Int, height: Int) { lastFrames = -1 }
-        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) { lastFrames = -1 }
+        override fun surfaceDestroyed(holder: android.view.SurfaceHolder) {
+            firstVideoFrameRendered = false
+            lastFrames = -1
+        }
     }
     private val createdAt = android.os.SystemClock.elapsedRealtime()
-    override val outputReady get() = !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO) || firstVideoFrameRendered
+    private val hasVideoTrack get() = player.currentTracks.containsType(C.TRACK_TYPE_VIDEO)
+    private val videoSelected get() = player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)
+    override val outputReady get() = playbackState == Player.STATE_READY && player.currentTracks.groups.isNotEmpty() &&
+        (!hasVideoTrack || videoSelected && firstVideoFrameRendered)
+
+    private var rejectedVideo = false
+    private fun checkVideoSelection() {
+        if (rejectedVideo || playbackState != Player.STATE_READY || !hasVideoTrack || videoSelected ||
+            C.TRACK_TYPE_VIDEO in player.trackSelectionParameters.disabledTrackTypes) return
+        rejectedVideo = true
+        for (group in player.currentTracks.groups) {
+            if (group.type != C.TRACK_TYPE_VIDEO) continue
+            for (i in 0 until group.length) {
+                val format = group.getTrackFormat(i)
+                TvDiagnostics.record("Exo 视频未选中 · ${format.sampleMimeType} ${format.codecs} " +
+                    "${format.width}×${format.height} support=${group.getTrackSupport(i)}")
+            }
+        }
+        failed(PlaybackFailure.FORMAT)
+    }
 
     fun frameFailure(switchingDisplay: Boolean): PlaybackFailure? {
-        val surface = videoSurfaceView?.holder?.surface
-        val counters = player.videoDecoderCounters
-        val format = player.videoFormat
-        if (switchingDisplay || !isPlaying || tunnelPlayback || !view.isShown || !view.hasWindowFocus() ||
-            surface?.isValid != true || counters == null || format == null || videoDecoder == null ||
-            !player.currentTracks.isTypeSelected(C.TRACK_TYPE_VIDEO)) {
+        val surface = view.videoSurfaceView
+        val available = when (surface) {
+            is SurfaceView -> surface.holder.surface.isValid
+            is android.view.TextureView -> surface.isAvailable
+            else -> false
+        }
+        if (switchingDisplay || !isPlaying || !available || surface?.isShown != true || !view.hasWindowFocus() ||
+            !videoSelected || tunnelPlayback && firstVideoFrameRendered) {
             lastFrames = -1
             return null
         }
-        counters.ensureUpdated()
+        // 首帧只认渲染回调。某些固件即使没有创建视频解码器，音频时钟也会一直推进。
+        val counters = player.videoDecoderCounters
+        counters?.ensureUpdated()
+        val frames = if (firstVideoFrameRendered) counters?.renderedOutputBufferCount ?: 0 else 0
         val now = android.os.SystemClock.elapsedRealtime()
-        val frames = counters.renderedOutputBufferCount
         val at = currentPosition
         val delta = at - lastFramePosition
         if (frames != lastFrames || now - lastSample !in 1..1500 ||
@@ -209,10 +239,26 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
         lastFrames = frames
         lastFramePosition = at
         lastSample = now
-        if (now - frozenSince < 10000L) return null
-        val failure = if (frames == 0) PlaybackFailure.FIRST_FRAME else PlaybackFailure.STALL
-        TvDiagnostics.record("Exo $failure · $videoDecoder ${format.sampleMimeType} ${format.width}×${format.height} " +
+        val timeout = if (firstVideoFrameRendered) 10000L else 8000L
+        if (now - frozenSince < timeout) return null
+        val failure = if (firstVideoFrameRendered) PlaybackFailure.STALL else PlaybackFailure.FIRST_FRAME
+        val format = player.videoFormat
+        TvDiagnostics.record("Exo $failure · $videoDecoder ${format?.sampleMimeType} ${format?.width}×${format?.height} " +
             "帧=$frames 进度增量=$delta ms 状态=$playbackState")
+        if (tunnelPlayback) {
+            val position = player.currentPosition
+            val index = player.currentMediaItemIndex
+            lastFrames = -1
+            tunnelFailed = true
+            player.stop()
+            updateTunnelOutput(false)
+            player.seekTo(index, position)
+            player.prepare()
+            val message = "隧道播放无画面，已自动切换普通解码"
+            TvDiagnostics.record("Exo $message · 位置=$at")
+            android.widget.Toast.makeText(view.context, message, android.widget.Toast.LENGTH_SHORT).show()
+            return null
+        }
         return failure
     }
 
@@ -382,6 +428,7 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
             }
 
             override fun onEvents(player: Player, events: Player.Events) {
+                checkVideoSelection()
                 if (!player.isPlaying || events.contains(Player.EVENT_POSITION_DISCONTINUITY)) lastFrames = -1
                 changed()
             }

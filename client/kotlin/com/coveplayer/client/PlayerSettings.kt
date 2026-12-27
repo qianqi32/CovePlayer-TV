@@ -4,6 +4,8 @@ import android.content.SharedPreferences
 
 internal typealias SettingsGroup = Pair<String, List<Pair<String, () -> Unit>>>
 
+internal const val TEXTURE_VIEW = "TextureView（黑屏兼容）"
+internal const val SURFACE_VIEW = "SurfaceView（默认）"
 internal val nativeDecoderModes = setOf("硬件优先", "软件优先")
 
 internal fun SharedPreferences.nativeDecoder(name: String): String {
@@ -206,6 +208,7 @@ internal class PlayerSettings(
     fun advanced(name: String) = when (name) {
         EXO -> buildList {
             add(label("视频解码", "videoDecoder", "自动"))
+            add(label("视频渲染视图", "exoSurface", SURFACE_VIEW))
             if (supportsSoftwareAudio) add(label("音频解码", "audioDecoder", "自动"))
             val seconds = bufferPrefs.getInt("exoBufferSeconds", 0)
             fun bufferLabel(value: Int) = if (value == 0) "自动" else "$value 秒"

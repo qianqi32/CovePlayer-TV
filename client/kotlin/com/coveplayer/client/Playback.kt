@@ -307,7 +307,7 @@ internal fun Activity.showPlayer(
     val tick = object : Runnable {
         override fun run() {
             if (released || !player.isPlaying) return
-            report(Event.PROGRESS)
+            if (started) report(Event.PROGRESS)
             handler.postDelayed(this, 10000)
         }
     }
@@ -613,15 +613,15 @@ internal fun Activity.showPlayer(
             if (playing) {
                 handler.post(skip)
                 controls.scheduleHide()
-                if (!started) {
-                    started = true
-                    onStarted?.invoke()
-                    prefetch?.warm(stream.positionMs, options.creditsTarget(player.duration))
-                    nextPrefetch = prepareNext?.invoke()
-                    report(Event.START)
-                }
                 handler.postDelayed(tick, 10000)
             }
+        }
+        if (playing && !started && player.active.outputReady) {
+            started = true
+            onStarted?.invoke()
+            prefetch?.warm(stream.positionMs, options.creditsTarget(player.duration))
+            nextPrefetch = prepareNext?.invoke()
+            report(Event.START)
         }
         if (requested != player.playWhenReady) {
             requested = player.playWhenReady

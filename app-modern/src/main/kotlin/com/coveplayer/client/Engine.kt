@@ -13,6 +13,7 @@ import io.github.anilbeesetti.nextlib.media3ext.ffdecoder.NextRenderersFactory
 import androidx.media3.extractor.text.DefaultSubtitleParserFactory
 import androidx.media3.extractor.ts.TsExtractor
 
+internal val texturePlayerLayout = com.coveplayer.tv.R.layout.player_texture
 internal const val supportsSoftwareAudio = true
 internal fun prefetchDiscardTrack() = androidx.media3.extractor.DiscardingTrackOutput()
 internal fun bluRayTsExtractor(clock: androidx.media3.common.util.TimestampAdjuster, languages: Map<Int, String>) =
