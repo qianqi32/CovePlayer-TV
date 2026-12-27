@@ -108,6 +108,7 @@ internal val accent = TvColors.Primary
 internal val ink = TvColors.Background
 
 @Composable
+@OptIn(coil.annotation.ExperimentalCoilApi::class)
 private fun Catalog(library: Library, browser: Browser) {
     val context = LocalContext.current
     val reduced = browser.reduceEffects

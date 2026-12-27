@@ -1024,6 +1024,15 @@ class Browser(
             }
         }
         return phoneMain {
+            if (action == "translation") {
+                if (busy || player != null || menu?.isShowing == true) return@phoneMain PhoneReply("请先关闭电视上的弹窗或播放器")
+                val profile = runCatching { TranslationProfile(JSONObject(value)) }.getOrNull()
+                    ?: return@phoneMain PhoneReply("请核对档案、模型、批量参数和 HTTPS 或局域网接口地址")
+                panel("保存 AI 字幕翻译档案", listOf("取消" to {}, "确认保存" to { profile.save(activity) }),
+                    description = "${profile.name} · ${profile.model} → ${profile.target}\n${profile.base}\n同名档案会被替换。")
+                proxyDialog = menu
+                return@phoneMain PhoneReply("请用电视遥控器确认保存")
+            }
             val remote = remotePlayback
             if (proxyDialog?.isShowing == true && action in setOf("key", "text", "proxy", "subscription")) {
                 return@phoneMain PhoneReply("请在电视上确认或取消代理设置")
@@ -3392,6 +3401,9 @@ class Browser(
             "海报图片" to (cache.resolve("poster-images") to { checkNotNull(clearPosters).invoke() }),
             "媒体列表与详情" to (cache.resolve("media-v1.db") to { current.cache.clearAll() }),
             "第三方元数据" to (activity.getDatabasePath("metadata-v1.db") to { MetadataRepository.clearAll(activity) }),
+            "AI 字幕翻译" to (activity.getDatabasePath("translations.db") to {
+                TranslationCache(activity).use { it.clear() }
+            }),
             "播放预读" to (cache.resolve("playback-prefetch") to {
                 if (!PlaybackPrefetch.clear(activity)) throw ServerError("播放预读正在使用，请结束播放后再清理")
             })
@@ -3533,7 +3545,16 @@ class Browser(
         for ((scope, store) in listOf("当前账号" to prefs, "本地播放与 DLNA" to local.prefs)) {
             val styles = PlayerSettings(store, ::choices, ::reload)
             val connection = DanmakuSettings(store, services, ::choices, ::prompt, ::information, changed = ::reload)
-            val providers = listOf("ASSRT", "OpenSubtitles").map { service ->
+            val providers = listOf("AI 字幕翻译档案" to {
+                val profiles = TranslationProfile.all(activity)
+                choices("AI 字幕翻译档案", listOf("手机扫码添加或更新" to ::phoneSetup) + profiles.map { profile ->
+                    "${profile.name} · ${profile.model} · ${profile.target}" to {
+                        confirmDanger("删除档案", profile.name, "删除") {
+                            activity.getSharedPreferences("subtitle-profiles", 0).edit().remove(profile.name).apply()
+                        }
+                    }
+                })
+            }) + listOf("ASSRT", "OpenSubtitles").map { service ->
                 "$service · 在线字幕" to { configureService(store, service) }
             }
             groups.add("字幕 · $scope" to (styles.subtitles(activity.filesDir) + providers))

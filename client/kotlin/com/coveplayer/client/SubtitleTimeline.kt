@@ -222,6 +222,44 @@ internal class SubtitleTimeline(
 ) : Runnable {
     private val handler = Handler(Looper.getMainLooper())
     private var lines = emptyList<Caption>()
+    private var translation: TranslationJob? = null
+    private val translated = mutableMapOf<Int, String>()
+    private var bilingual = true
+    private var translationStatus = ""
+
+    private fun stopTranslation() {
+        translation?.cancel()
+        translation = null
+        translated.clear()
+        translationStatus = ""
+        current = ""
+        overlay.setCues(emptyList())
+    }
+
+    private fun translate() {
+        val profiles = TranslationProfile.all(overlay.context)
+        if (profiles.isEmpty()) return information("AI 字幕翻译", "请在设置的字幕翻译档案中扫码添加接口")
+        choices("选择翻译档案 · 将发送字幕到所选服务", profiles.map { profile ->
+            "${profile.name} · ${profile.target} · ${if (profile.bilingual) "双语" else "仅译文"}" to {
+                stopTranslation()
+                styled = false
+                generation++
+                handler.removeCallbacks(this)
+                run()
+                bilingual = profile.bilingual
+                val start = lines.indexOfLast { it.start <= player.currentPosition - delay }.coerceAtLeast(0)
+                translationStatus = "0 / ${lines.size}"
+                translation = TranslationJob(overlay.context.applicationContext, profile, lines.map { it.text }, start) { batch, done, error ->
+                    translated.putAll(batch)
+                    translationStatus = "$done / ${lines.size}"
+                    if (error != null || done == lines.size) {
+                        translation = null
+                        android.widget.Toast.makeText(overlay.context, error ?: "字幕翻译完成", android.widget.Toast.LENGTH_LONG).show()
+                    }
+                }.also { it.start() }
+            }
+        })
+    }
     private val frames = Executors.newSingleThreadExecutor()
     private val frameInterval = if (overlay.context.reducedMemory()) 100L else 34L
     private var track: AssTrack? = null
@@ -286,6 +324,7 @@ internal class SubtitleTimeline(
                         return@post
                     }
                     if (secondary) player.active.secondary(-1) else if (lines.isEmpty()) player.externalSubtitle(true)
+                    stopTranslation()
                     activeTag = tag
                     retryStyle = if (result.script != null) ({ load(tag, true, open) }) else null
                     lines = result.lines
@@ -349,7 +388,10 @@ internal class SubtitleTimeline(
         val active = mutableListOf<String>()
         while (index >= 0 && lastEnd[index] > at) {
             val line = lines[index--]
-            if (line.end > at) active.add(line.text)
+            if (line.end > at) {
+                val result = translated[index + 1]
+                active.add(if (result == null) line.text else if (bilingual) "${line.text}\n$result" else result)
+            }
         }
         val text = active.asReversed().joinToString("\n")
         if (text != current) {
@@ -377,6 +419,7 @@ internal class SubtitleTimeline(
     }
 
     fun clear() {
+        stopTranslation()
         reader?.interrupt()
         reader = null
         handler.removeCallbacks(this)
@@ -397,6 +440,8 @@ internal class SubtitleTimeline(
     fun actions(): List<Pair<String, () -> Unit>> {
         if (lines.isEmpty()) return emptyList()
         val modes = mutableListOf<Pair<String, () -> Unit>>()
+        if (translation == null) modes.add("AI 字幕翻译 $translationStatus" to ::translate)
+        if (translation != null || translated.isNotEmpty()) modes.add("关闭翻译 · $translationStatus" to ::stopTranslation)
         val activeTrack = track
         if (activeTrack != null) {
             modes.add((if (styled) "切换为纯文字字幕" else "使用 ASS 字幕样式") to toggle@{
