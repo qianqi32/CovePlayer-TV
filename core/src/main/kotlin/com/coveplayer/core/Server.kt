@@ -94,7 +94,7 @@ class Stream(val url: String, val headers: Map<String, String>, val hls: Boolean
              val dolbyVision: DolbyVisionInfo? = null,
              val dolbyVisionBaseLayer: DolbyVisionBaseLayer? = null, val discImage: Boolean = false,
              val discPlaylist: Boolean = false, val discDirectory: Boolean = false,
-             val strm: Boolean = false)
+             val strm: Boolean = false, val canRetryDolbyVisionBaseLayer: Boolean = false)
 
 enum class Event(val path: String) { START(""), PROGRESS("/Progress"), STOP("/Stopped") }
 
@@ -945,7 +945,9 @@ class Server(address: String, private val deviceId: String, private val transpor
         val dv = videoStream(source)?.dolbyVision()
         val discImage = directSource != null && isoImage(source)
         val discDirectory = directSource?.let(::bluRayDirectory)
-        val layer = if (directSource != null && !discImage && discDirectory == null && dv != null && !allowDolbyVision(dv)) baseLayer(source, dv) else null
+        val compatibleLayer = if (directSource != null && !discImage && discDirectory == null && dv != null)
+            baseLayer(source, dv) else null
+        val layer = compatibleLayer?.takeUnless { dv != null && allowDolbyVision(dv) }
         val method = when {
             directSource == null -> "Transcode"
             discImage || discDirectory != null -> "DirectPlay"
@@ -1045,7 +1047,8 @@ class Server(address: String, private val deviceId: String, private val transpor
             subtitle ?: source.optInt("DefaultSubtitleStreamIndex").takeUnless { source.isNull("DefaultSubtitleStreamIndex") },
             externalSubtitles, externalAudios, dv, layer, discImage, discPlaylist, discDirectory != null,
             source.text("Container").equals("strm", true) ||
-                source.text("Path").substringBefore('?').substringBefore('#').endsWith(".strm", true))
+                source.text("Path").substringBefore('?').substringBefore('#').endsWith(".strm", true),
+            canRetryDolbyVisionBaseLayer = compatibleLayer != null && layer == null)
     }
 
     private fun mediaUrl(path: String): String {

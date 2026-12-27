@@ -3755,7 +3755,8 @@ class Browser(
     private fun play(current: Library, item: Video, source: String? = null,
                      position: Long = item.positionMs, mode: Int = quality,
                      audio: Int? = null, subtitle: Int? = null, queued: Boolean = false,
-                     resumeBack: Boolean = true, discTitle: String? = null, explicitKernel: String? = null) {
+                     resumeBack: Boolean = true, discTitle: String? = null, explicitKernel: String? = null,
+                     retryBaseLayer: Boolean = false) {
         val server = current.server
         detailWarm?.cancel(true)
         val generation = privacyGeneration
@@ -3857,7 +3858,8 @@ class Browser(
                 fun negotiate(forceTranscode: Boolean, version: String?) =
                     server.playback(item.copy(positionMs = startPosition), forceTranscode, audioCodecs(), baselineOnly(),
                         version, audio, subtitle, listOf(6000000, 6000000, 3000000, 1000000)[mode],
-                        videoCodecs, dolbyPolicy::preserve, dolbyPolicy::baseLayer, allowDiscImage = IsoNative.available, sourceOrder = order)
+                        videoCodecs, { !retryBaseLayer && dolbyPolicy.preserve(it) }, dolbyPolicy::baseLayer,
+                        allowDiscImage = IsoNative.available, sourceOrder = order)
                 val stream = negotiate(transcode, source)
                 val uri = android.net.Uri.parse(stream.url)
                 val title = try {
@@ -3997,6 +3999,13 @@ class Browser(
                 if (pendingTv != null) return@showPlayer openPendingTv()
                 if (visible) {
                     when {
+                        !retryBaseLayer && stream.canRetryDolbyVisionBaseLayer && error?.canRetryBaseLayer == true -> {
+                            TvDiagnostics.record("Dolby Vision · $error · 重试 HEVC 基础层")
+                            android.widget.Toast.makeText(activity, "杜比视界播放失败，正在使用 HEVC 基础层",
+                                android.widget.Toast.LENGTH_SHORT).show()
+                            play(current, item, stream.sourceId, at, mode, audio, subtitle, queued,
+                                resumeBack = false, explicitKernel = EXO, retryBaseLayer = true)
+                        }
                         error != null && (error.compatibility || error == PlaybackFailure.PREMATURE) && !transcode &&
                             (!playbackStarted || stream.strm || stream.dolbyVision != null ||
                                 stream.discDirectory || stream.discPlaylist || stream.discImage) &&

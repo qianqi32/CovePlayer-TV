@@ -28,6 +28,8 @@ internal enum class PlaybackFailure(val hint: String, val compatibility: Boolean
     FIRST_FRAME("等待视频首帧超时", true), STALL("播放时间推进但画面停滞", true),
     CANCELLED("已取消播放"), PREMATURE("媒体提前结束"), UNKNOWN("播放失败，请重新加载或选择其他版本");
 
+    val canRetryBaseLayer get() = this == FIRST_FRAME || this == VIDEO || this == FORMAT || this == INIT
+
     companion object {
         fun classify(error: Throwable): PlaybackFailure {
             val causes = generateSequence(error) { it.cause }
@@ -391,6 +393,8 @@ internal class KernelSession(
             surface.post {
                 if (released || switching || active !== next) return@post
                 TvDiagnostics.record("$name · $reason · 状态=${next.playbackState} 位置=$currentPosition")
+                // 基础层需要重新协商原始文件地址，优先交回浏览页，避免各内核重复打开同一条 DV 流。
+                if (stream.canRetryDolbyVisionBaseLayer && reason.canRetryBaseLayer) return@post failed(reason)
                 val software = next is ExoKernel && !softwareRetry && reason in setOf(PlaybackFailure.VIDEO,
                     PlaybackFailure.INIT, PlaybackFailure.FIRST_FRAME, PlaybackFailure.STALL, PlaybackFailure.RENDER)
                 val transient = !networkRetried && reason in setOf(PlaybackFailure.TIMEOUT, PlaybackFailure.NETWORK)

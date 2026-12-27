@@ -121,8 +121,8 @@ private class BaseLayerTrack(
             output.format(format)
             return
         }
-        val profile = format.codecs?.takeIf { it.startsWith("dvhe.") || it.startsWith("dvh1.") }
-            ?.split('.')?.getOrNull(1)?.toIntOrNull()
+        val dvCodec = format.codecs?.takeIf { it.startsWith("dvhe.", true) || it.startsWith("dvh1.", true) }
+        val profile = dvCodec?.split('.')?.getOrNull(1)?.toIntOrNull()
         if (format.drmInitData != null || (profile != null && profile !in 7..8)) {
             throw IOException("此 Dolby Vision 轨道没有可用的明文 HEVC 基础层")
         }
@@ -135,7 +135,7 @@ private class BaseLayerTrack(
         if (layer != DolbyVisionBaseLayer.SDR) color.setColorSpace(C.COLOR_SPACE_BT2020)
         output.format(format.buildUpon()
             .setSampleMimeType(MimeTypes.VIDEO_H265)
-            .setCodecs(format.codecs?.takeUnless { mime == MimeTypes.VIDEO_DOLBY_VISION })
+            .setCodecs(format.codecs?.takeUnless { mime == MimeTypes.VIDEO_DOLBY_VISION || dvCodec != null })
             .setColorInfo(color.build())
             .setInitializationData(format.initializationData.map { data ->
                 val copy = data.copyOf()
