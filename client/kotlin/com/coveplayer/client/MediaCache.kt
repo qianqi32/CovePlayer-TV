@@ -324,6 +324,17 @@ internal class MediaCache(private val context: Context, private val server: Serv
         }
     }
 
+    @Synchronized fun clearAll() {
+        revision++
+        pending.clear()
+        memory.evictAll()
+        clearGeneration++
+        checkNotNull(disk { db ->
+            db.delete("snapshots", null, null)
+            db.execSQL("VACUUM")
+        })
+    }
+
     @Synchronized fun clear() {
         revision++
         pending.clear()

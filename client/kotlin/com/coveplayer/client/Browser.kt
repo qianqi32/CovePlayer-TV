@@ -3384,6 +3384,46 @@ class Browser(
             }))
     }
 
+    internal var clearPosters: (() -> Unit)? = null
+
+    private fun storage(current: Library) {
+        val cache = activity.cacheDir
+        val categories = linkedMapOf<String, Pair<java.io.File, () -> Unit>>(
+            "海报图片" to (cache.resolve("poster-images") to { checkNotNull(clearPosters).invoke() }),
+            "媒体列表与详情" to (cache.resolve("media-v1.db") to { current.cache.clearAll() }),
+            "第三方元数据" to (activity.getDatabasePath("metadata-v1.db") to { MetadataRepository.clearAll(activity) }),
+            "播放预读" to (cache.resolve("playback-prefetch") to {
+                if (!PlaybackPrefetch.clear(activity)) throw ServerError("播放预读正在使用，请结束播放后再清理")
+            })
+        )
+        fun clear(keys: List<String>) {
+            confirmDanger("清理缓存", keys.joinToString("、"), "确认清理") {
+                val playing = player?.isShowing == true
+                submit("正在清理缓存…", {
+                    keys.mapNotNull { name ->
+                        if (playing && name == "播放预读") "播放预读正在使用，已跳过"
+                        else try { categories.getValue(name).second(); null }
+                        catch (error: Exception) { "$name · ${failureMessage(error)}" }
+                    }
+                }) { errors ->
+                    if (errors.isEmpty()) storage(current) else information("清理结果", errors.joinToString("\n"))
+                }
+            }
+        }
+        submit("正在统计缓存…", {
+            categories.mapValues { (_, entry) ->
+                val path = entry.first
+                val bytes = if (path.name.endsWith(".db")) listOf("", "-wal", "-shm", "-journal").sumOf {
+                    java.io.File(path.path + it).length()
+                } else path.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+                android.text.format.Formatter.formatFileSize(activity, bytes)
+            }
+        }) { sizes ->
+            choices("存储与缓存管理", sizes.map { (name, size) -> "$name · $size" to { clear(listOf(name)) } } +
+                ("一键清理全部缓存" to { clear(categories.keys.toList()) }))
+        }
+    }
+
     internal fun settings(current: Library): List<SettingsGroup> {
         fun reload() = browse(current.query, replace = true)
         fun toggle(label: String, key: String, default: Boolean = false): Pair<String, () -> Unit> {
@@ -3500,7 +3540,7 @@ class Browser(
             groups.add("弹幕 · $scope" to (connection.options() + styles.danmakuStyle(activity.reducedMemory())))
         }
         val offlineNetwork = if (offline.unmeteredOnly()) "不计流量的网络" else "任何网络"
-        groups.add("网络存储" to listOf("本地视频与网络目录" to ::localMedia, "下载管理" to { downloads() },
+        groups.add("网络存储" to listOf("存储与缓存管理" to { storage(current) }, "本地视频与网络目录" to ::localMedia, "下载管理" to { downloads() },
             "后台下载 · $offlineNetwork" to {
                 choices("后台自动续传使用的网络", listOf("仅不计流量的网络" to true, "允许任何网络" to false).map { (label, enabled) ->
                     label to {

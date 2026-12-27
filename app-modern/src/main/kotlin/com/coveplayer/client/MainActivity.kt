@@ -121,7 +121,10 @@ private fun Catalog(library: Library, browser: Browser) {
             }
             .build()
     }
-    DisposableEffect(loader) { onDispose { loader.shutdown() } }
+    DisposableEffect(loader) {
+        browser.clearPosters = { loader.diskCache?.clear(); loader.memoryCache?.clear() }
+        onDispose { browser.clearPosters = null; loader.shutdown() }
+    }
     val homeState = remember(library.server, library.cache.clearGeneration) { HomeState() }
     val details = key(library.server) { androidx.compose.runtime.saveable.rememberSaveableStateHolder() }
     val item = library.item

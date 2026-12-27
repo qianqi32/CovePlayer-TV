@@ -28,6 +28,8 @@ class MainActivity : Activity() {
     private lateinit var server: EditText
     private var client: okhttp3.OkHttpClient? = null
     private var images: Picasso? = null
+    private val posterCache by lazy { Cache(cacheDir.resolve("poster-images"), 64L * 1024 * 1024) }
+    private val posterMemory = com.squareup.picasso.LruCache(6 * 1024 * 1024)
     private var homeSectionKey = Section.Feature.name
     private val selectedIndices = mutableMapOf<String, Int>()
     private val selectedIds = mutableMapOf<String, String>()
@@ -208,11 +210,12 @@ class MainActivity : Activity() {
         login.visibility = View.GONE
         tools.visibility = View.VISIBLE
         val imageClient = library.images.newBuilder()
-            .cache(Cache(cacheDir.resolve("poster-images"), 64L * 1024 * 1024))
+            .cache(posterCache)
             .build()
         val loader = images ?: Picasso.Builder(this).downloader(OkHttp3Downloader(imageClient))
-            .memoryCache(com.squareup.picasso.LruCache(6 * 1024 * 1024)).defaultBitmapConfig(Bitmap.Config.RGB_565).build()
+            .memoryCache(posterMemory).defaultBitmapConfig(Bitmap.Config.RGB_565).build()
         images = loader
+        browser.clearPosters = { posterCache.evictAll(); posterMemory.clear() }
         val query = library.query
         val nav = buttons(R.id.nav, browser.navigation())
         if (query.settings) {

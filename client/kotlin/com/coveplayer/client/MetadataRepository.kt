@@ -85,6 +85,13 @@ internal class MetadataRepository(context: Context, private val account: Account
         @Synchronized private fun database(context: Context) =
             database ?: MetadataDatabase(context.applicationContext).also { database = it }
 
+        fun clearAll(context: Context) {
+            synchronized(refreshing) { retryAfter.clear() }
+            val db = database(context).writableDatabase
+            db.delete("metadata", null, null)
+            db.execSQL("VACUUM")
+        }
+
         fun clear(context: Context, owner: String) {
             synchronized(refreshing) { retryAfter.keys.removeAll { it.first() == owner } }
             database(context).writableDatabase.delete("metadata", "owner=?", arrayOf(owner))
