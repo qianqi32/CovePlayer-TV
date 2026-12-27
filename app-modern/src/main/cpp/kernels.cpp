@@ -20,6 +20,7 @@ struct Session {
     bool passthroughRequested = false;
     int height = 0;
     int terminal = 0;
+    int mpvError = 0;
     int64_t duration = 0;
     int activeAudio = 0;
     std::vector<int> audioIds, subtitleIds;
@@ -112,12 +113,27 @@ struct Session {
             if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->error < 0) terminal = -1;
             if (event->event_id == MPV_EVENT_END_FILE) {
                 auto* end = static_cast<mpv_event_end_file*>(event->data);
-                terminal = end->reason == MPV_END_FILE_REASON_EOF ? 2 : -1;
+                mpvError = end->error;
+                if (end->reason == MPV_END_FILE_REASON_EOF) terminal = 2;
+                else if (end->error == MPV_ERROR_VO_INIT_FAILED) terminal = -2;
+                // 部分构建在创建 EGL 上下文失败时只返回通用错误，限首次起播阶段重试。
+                else if (!loaded && end->error == MPV_ERROR_GENERIC) terminal = -3;
+                else terminal = -1;
             }
         }
         if (terminal) return terminal;
         if (!loaded || text("paused-for-cache") == "yes" || text("seeking") == "yes") return 0;
-        return text("current-vo").empty() ? -1 : 1;
+        if (!text("current-vo").empty()) return 1;
+        // EGL 初始化失败后 MPV 可能只保留音频输出。封面图不属于待播放的视频轨。
+        const int count = integer("track-list/count");
+        bool audio = false;
+        for (int i = 0; i < count; ++i) {
+            const auto path = "track-list/" + std::to_string(i) + "/";
+            const auto type = text(path + "type");
+            if (type == "video" && text(path + "albumart") != "yes") return -2;
+            if (type == "audio") audio = true;
+        }
+        return audio ? 1 : -1;
     }
 
     int mdkState() {
@@ -203,6 +219,7 @@ JNIEXPORT void JNICALL JNI(poll)(JNIEnv* env, jobject, jlong handle, jlongArray 
     auto& s = *session(handle);
     jlong values[5] = {};
     values[0] = s.mpv ? s.mpvState() : s.mdkState();
+    if (values[0] < 0) values[1] = s.mpvError;
     if (values[0] == 1) {
         if (s.mpv) {
             values[1] = static_cast<jlong>(s.number("time-pos") * 1000);

@@ -208,6 +208,7 @@ internal class KernelSession(
     private var hidden = false
     private var released = false
     private var softwareRetry = false
+    private var recoveryCause: PlaybackFailure? = null
     fun monitorFrames() {
         if (switching || released || !::active.isInitialized) return
         val exo = active as? ExoKernel ?: return
@@ -336,6 +337,7 @@ internal class KernelSession(
             (label + kernelHealth(name)?.let { " · $it" }.orEmpty()) to {
                 if (!released && name != active.name) {
                     attempted.clear()
+                    recoveryCause = null
                     softwareRetry = false
                     rememberOnReady = true
                     switchTo(name)
@@ -375,6 +377,7 @@ internal class KernelSession(
             if (next.playbackState == Player.STATE_READY && next.outputReady) {
                 if (!confirmed) {
                     confirmed = true
+                    recoveryCause = null
                     clearFailures(name)
                     if (recoveryAttempts > 0) TvDiagnostics.record("恢复就绪 $name · 第 $recoveryAttempts 次")
                 }
@@ -387,12 +390,14 @@ internal class KernelSession(
             changed()
         }
         next.tracksReady = { restoreTracks() }
-        next.failed = failure@{ reason ->
+        next.failed = failure@{ failure ->
             if (released || switching || active !== next || failurePending) return@failure
             failurePending = true
             surface.post {
                 if (released || switching || active !== next) return@post
-                TvDiagnostics.record("$name · $reason · 状态=${next.playbackState} 位置=$currentPosition")
+                TvDiagnostics.record("$name · $failure · 状态=${next.playbackState} 位置=$currentPosition")
+                // 备用内核未出画就返回未知错误时，沿用原兼容性错误继续换核或转码。
+                val reason = if (failure == PlaybackFailure.UNKNOWN) recoveryCause ?: failure else failure
                 // 基础层需要重新协商原始文件地址，优先交回浏览页，避免各内核重复打开同一条 DV 流。
                 if (stream.canRetryDolbyVisionBaseLayer && reason.canRetryBaseLayer) return@post failed(reason)
                 val software = next is ExoKernel && !softwareRetry && reason in setOf(PlaybackFailure.VIDEO,
@@ -411,6 +416,7 @@ internal class KernelSession(
                 if (target == null) {
                     failed(reason)
                 } else {
+                    if (reason.compatibility) recoveryCause = reason
                     recoveryAttempts++
                     val action = when {
                         transient -> "重新连接"

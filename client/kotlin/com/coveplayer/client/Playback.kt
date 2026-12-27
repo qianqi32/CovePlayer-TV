@@ -544,6 +544,7 @@ internal fun Activity.showPlayer(
             if (released || !player.isPlaying) return
             sampleProgress()
             player.monitorFrames()
+            if (!player.isPlaying) return
             options.updateMarkedSection(controls.updateSkip)
             handler.postDelayed(this, 500)
         }

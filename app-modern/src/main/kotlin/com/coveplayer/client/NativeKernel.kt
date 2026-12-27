@@ -256,7 +256,18 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 val before = playbackState
                 val hadFrame = lastFrame > 0L
                 when (result[0]) {
-                    -1L -> return@update failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
+                    -3L -> {
+                        TvDiagnostics.record("MPV · 起播失败 code=${result[1]}")
+                        return@update failed(relay?.upstreamFailure ?: PlaybackFailure.INIT)
+                    }
+                    -2L -> {
+                        TvDiagnostics.record("MPV · 存在视频轨但未建立视频输出")
+                        return@update failed(PlaybackFailure.RENDER)
+                    }
+                    -1L -> {
+                        if (name == "MPV") TvDiagnostics.record("MPV · 播放失败 code=${result[1]}")
+                        return@update failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
+                    }
                     2L -> {
                         if (duration > 0) currentPosition = duration
                         playbackState = Player.STATE_ENDED
