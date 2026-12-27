@@ -70,7 +70,7 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
                     }
                     416 -> if (contentRange == "bytes */$position") 0L
                         else throw IOException("HTTP 播放位置超出文件大小")
-                    else -> throw IOException("HTTP 播放读取失败（HTTP ${reply.code()}）")
+                    else -> throw IOException("HTTP 播放读取失败（HTTP ${reply.code()}）", com.coveplayer.core.ServerError("读取媒体失败", reply.code()))
                 }
                 val mime = reply.header("Content-Type").orEmpty().lowercase()
                 if (size != 0L && (mime.startsWith("text/html") || mime.startsWith("application/json"))) {

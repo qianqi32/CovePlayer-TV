@@ -48,6 +48,16 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         }, "CoveMediaRelay").start()
     }
 
+    @Volatile var upstreamFailure: PlaybackFailure? = null
+        private set
+
+    private inline fun <T> readSource(read: () -> T): T = try {
+        read().also { upstreamFailure = null }
+    } catch (error: IOException) {
+        if (!server.isClosed) upstreamFailure = PlaybackFailure.classify(error)
+        throw error
+    }
+
     private fun serve(socket: Socket) {
         socket.soTimeout = 5000
         val reader = socket.getInputStream().bufferedReader(Charsets.US_ASCII)
@@ -76,7 +86,7 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         val output = socket.getOutputStream()
         var data = upstream.createDataSource()
         try {
-            val total = data.open(DataSpec.Builder().setUri(uri).build())
+            val total = readSource { data.open(DataSpec.Builder().setUri(uri).build()) }
             val actualStart = when {
                 !partial -> 0L
                 start != null -> start
@@ -93,7 +103,7 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
             val remaining = if (actualStart != 0L && !head) {
                 data.close()
                 data = upstream.createDataSource()
-                data.open(DataSpec.Builder().setUri(uri).setPosition(actualStart).build())
+                readSource { data.open(DataSpec.Builder().setUri(uri).setPosition(actualStart).build()) }
             } else if (total >= 0) total - actualStart else total
             val knownTotal = if (remaining >= 0) actualStart + remaining else total
             val last = when {
@@ -122,7 +132,7 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
             var sent = 0L
             while (!server.isClosed && (length < 0 || sent < length)) {
                 val count = if (length < 0) buffer.size else minOf(buffer.size.toLong(), length - sent).toInt()
-                val bytes = data.read(buffer, 0, count)
+                val bytes = readSource { data.read(buffer, 0, count) }
                 if (bytes <= 0) break
                 output.write(buffer, 0, bytes)
                 sent += bytes

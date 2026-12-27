@@ -307,12 +307,14 @@ class Browser(
         menu?.dismiss()
     }
 
-    private fun <T> submit(message: String, action: () -> T, recover: ((String) -> Unit)? = null, success: (T) -> Unit) {
+    private fun <T> submit(message: String, action: () -> T, recover: ((String) -> Unit)? = null,
+                           playbackError: ((PlaybackFailure) -> Unit)? = null, success: (T) -> Unit) {
         if (busy) return playbackHost.abortPending()
         cancelNavigation()
         busy = true
         render(library, message)
         val privateRequest = accounts.unlocked
+        val generation = privacyGeneration
         val held = playbackHost.pending
         val job = requests.submit {
             val result = try {
@@ -336,14 +338,24 @@ class Browser(
                 busy = false
                 val initial = restoring
                 restoring = false
+                if (playbackError != null && (generation != privacyGeneration)) {
+                    playbackHost.abortPending()
+                    render(library, "")
+                    return@runOnUiThread
+                }
                 result.fold({ value ->
                     if (!initial) render(library, "")
                     success(value)
                 }, { error ->
                     playbackHost.abortPending()
-                    val message = failureMessage(error)
+                    val reason = if (playbackError == null) null else PlaybackFailure.classify(error).let {
+                        if (it == PlaybackFailure.UNKNOWN) PlaybackFailure.NEGOTIATION else it
+                    }
+                    val message = reason?.hint ?: failureMessage(error)
                     render(library, message)
-                    if (visible && recover != null) {
+                    if (visible && playbackError != null && reason != null) {
+                        playbackError(reason)
+                    } else if (visible && recover != null) {
                         recover(message)
                     } else if (visible && (library != null || initial || error is java.io.IOException)) {
                         val repeat = { submit("正在重试…", action, success = success) }
@@ -1290,8 +1302,8 @@ class Browser(
                     }, onClose = { ended, error, at ->
                         player = null
                         menu?.dismiss()
-                        castController.closed(item, ended, error, at)
-                        if (visible && error != null && castController.isCurrent(item)) choices("投屏播放失败 · $error", listOf(
+                        castController.closed(item, ended, error?.hint, at)
+                        if (visible && error != null && castController.isCurrent(item)) choices("投屏播放失败 · ${error.hint}", listOf(
                             "重试投屏" to { castController.action("AVTransport", "Play", mapOf("Speed" to "1")) },
                             "返回本机媒体" to ::localMedia))
                     }) { name, tracks, _ ->
@@ -1358,7 +1370,17 @@ class Browser(
             val savedMap = accounts.list(account)
             val savedCards = accounts.cards().associateBy { it.id }
             val discovered = if (account.jellyfin) emptyList() else {
-                val fresh = current.server.discoverRoutes()
+                val fresh = try {
+                    current.server.discoverRoutes()
+                } catch (error: Exception) {
+                    if (error is InterruptedException || Thread.currentThread().isInterrupted) throw error
+                    if (savedMap.size <= 1 && account.rootAddress == account.address && discoveredRoutes[account.rootAddress].isNullOrEmpty()) throw error
+                    activity.runOnUiThread {
+                        if (visible && library === current) android.widget.Toast.makeText(activity,
+                            "无法获取最新线路，显示已保存的线路", android.widget.Toast.LENGTH_SHORT).show()
+                    }
+                    emptyList()
+                }
                 if (fresh.isNotEmpty()) {
                     discoveredRoutes[account.rootAddress] = fresh
                     fresh
@@ -1397,7 +1419,10 @@ class Browser(
                     else -> text to { switchToRoute(current, candidate) }
                 }
             }
-            if (duringPlayback != null) return@submit choices("切换播放线路", options)
+            if (duringPlayback != null) {
+                if (candidates.none { !it.active }) return@submit information("切换播放线路", "当前账号没有其他可用线路")
+                return@submit choices("切换播放线路", options)
+            }
             choices("切换线路 · ${account.name}（共 ${candidates.size} 条）", options + listOf(
                 "测速并选择线路" to { measureRoutes(current, candidates) },
                 "登录另一条线路" to ::addServer, "全部服务器与账号" to ::manageAccounts))
@@ -2028,7 +2053,7 @@ class Browser(
                 player = null
                 if (visible) nextAngle?.let { return@showPlayer it() }
                 menu?.dismiss()
-                if (visible && error != null) choices(error, listOf("重试" to { playLocal(entry, queued, position, folder, resumeBack = false, restore = restore) },
+                if (visible && error != null) choices(error.hint, listOf("重试" to { playLocal(entry, queued, position, folder, resumeBack = false, restore = restore) },
                     "重新选择文件" to { pickVideo(false) }))
                 else if (visible && ended && queued) {
                     val entries = local.list("queue")
@@ -3655,9 +3680,10 @@ class Browser(
     private fun play(current: Library, item: Video, source: String? = null,
                      position: Long = item.positionMs, mode: Int = quality,
                      audio: Int? = null, subtitle: Int? = null, queued: Boolean = false,
-                     resumeBack: Boolean = true, discTitle: String? = null) {
+                     resumeBack: Boolean = true, discTitle: String? = null, explicitKernel: String? = null) {
         val server = current.server
         detailWarm?.cancel(true)
+        val generation = privacyGeneration
         val order = prefs.getString("sourceOrder", "自动选择").orEmpty()
         if (order == "每次询问" && source == null && item.sources.size > 1) {
             return panel("选择播放版本", item.sources.map { version ->
@@ -3680,7 +3706,9 @@ class Browser(
                 }))
             }) { (at, errors) ->
                 if (errors > 0) android.widget.Toast.makeText(activity, "$errors 个服务器无法读取进度", android.widget.Toast.LENGTH_SHORT).show()
-                if (visible && library?.server === server) play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle)
+                if (generation == privacyGeneration && visible && library?.server === server) {
+                    play(current, item, source, resumePosition(at), mode, audio, subtitle, queued, false, discTitle)
+                }
             }
         }
         val discPrefs by lazy { profile(server.account.deviceId) }
@@ -3694,21 +3722,28 @@ class Browser(
         val dolbyPolicy = DolbyVisionPolicy(activity.window.decorView.display,
             prefs.getString("dolbyVisionMode", "自动"))
         val transcode = mode != 0 || audio != null || (subtitle != null && subtitle >= 0)
-        fun recover(message: String, at: Long, failedSource: String?) {
+        fun recover(reason: PlaybackFailure, at: Long, failedSource: String?) {
+            if (reason == PlaybackFailure.CANCELLED) return
+            val media = reason.compatibility || reason == PlaybackFailure.UNKNOWN || reason == PlaybackFailure.PREMATURE
             val options = mutableListOf<Pair<String, () -> Unit>>()
-            options.add("重试" to { play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false) })
-            if (!transcode) options.add("改用转码" to { play(current, item, failedSource, at, 1, queued = queued, resumeBack = false) })
-            else options.add("自动画质与默认轨道" to { play(current, item, failedSource, at, 0, queued = queued, resumeBack = false) })
-            if (kernels.size > 1) options.add("切换播放内核" to {
-                val currentKernel = prefs.getString("kernel", AUTO)
+            if (reason == PlaybackFailure.AUTH) options.add("重新登录" to { editRoute(server.account.deviceId) })
+            val retry = if (reason == PlaybackFailure.MISSING) "重新加载" else "重试"
+            options.add(retry to {
+                play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false,
+                    discTitle = discTitle, explicitKernel = explicitKernel)
+            })
+            if (media && !transcode) options.add("改用转码" to { play(current, item, failedSource, at, 1, queued = queued, resumeBack = false) })
+            else if (media) options.add("自动画质与默认轨道" to { play(current, item, failedSource, at, 0, queued = queued, resumeBack = false) })
+            if (media && kernels.size > 1 && !transcode) options.add("切换播放内核" to {
+                val currentKernel = explicitKernel ?: prefs.getString("kernel", AUTO)
                 choices("切换播放内核", (listOf(AUTO) + kernels).map { name ->
                     (if (name == currentKernel) "✓  $name" else name) to {
-                        prefs.edit().putString("kernel", name).apply()
-                        play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false)
+                        play(current, item, failedSource, at, mode, audio, subtitle, queued, resumeBack = false,
+                            explicitKernel = name)
                     }
                 })
             })
-            for (version in item.sources) {
+            if (media || reason == PlaybackFailure.MISSING) for (version in item.sources) {
                 if (version.id != failedSource) {
                     val label = if (version.format.isNotBlank()) "${version.name} · ${version.format}" else version.name
                     options.add("切换版本 · $label" to {
@@ -3717,9 +3752,14 @@ class Browser(
                 }
             }
             if (queued) options.add("播放队列" to { queueMenu(current) { id -> episode(current, id, true) } })
-            options.add("切换线路" to { routes(current) })
+            options.add("切换线路" to {
+                routes(current) { candidate ->
+                    switchToRoute(current, candidate) { target -> episode(target, item.id, queued, at, failedSource) }
+                }
+            })
             options.add("切换账号" to ::chooseAccount)
-            choices(message, options)
+            options.add("返回" to {})
+            choices(reason.hint, options)
         }
 
         fun offerNext(id: String?, title: String?, autoCountdown: Boolean = true) {
@@ -3778,15 +3818,22 @@ class Browser(
                 } catch (error: Exception) {
                     if (Thread.currentThread().isInterrupted || error is InterruptedException ||
                         !(stream.discImage || stream.discPlaylist || stream.discDirectory)) throw error
+                    if (PlaybackFailure.classify(error) != PlaybackFailure.UNKNOWN) throw error
                     val fallback = negotiate(true, stream.sourceId)
                     if (!fallback.hls) throw ServerError("蓝光读取失败，服务器未提供 HLS 转码")
                     return@atStage Prepared(fallback, null, fallback = true)
                 }
                 Prepared(stream, title)
             }
-        }, recover = { recover(it, startPosition, source) }) { prepared ->
+        }, playbackError = { reason ->
+            TvDiagnostics.record("播放协商 · $reason")
+            recover(reason, startPosition, source)
+        }) { prepared ->
             val (stream, bluRay, discFallback) = prepared
-            if (!visible || library?.server !== server) { playbackHost.abortPending(); return@submit }
+            if (!visible || library?.server !== server || !accounts.allowed(server.account.deviceId)) {
+                playbackHost.abortPending()
+                return@submit
+            }
             if (discFallback) android.widget.Toast.makeText(activity, "蓝光读取失败，正在使用服务器转码",
                 android.widget.Toast.LENGTH_SHORT).show()
             val playItem = bluRay?.let { title ->
@@ -3842,7 +3889,7 @@ class Browser(
                     }
                 }) else null,
                 holdForNext = autoNext && (series != null || queued),
-                prepareNext = prepareNext,
+                prepareNext = prepareNext, explicitKernel = explicitKernel,
                 onStarted = {
                     playbackStarted = true
                     prepared.selected?.let { selected ->
@@ -3870,7 +3917,7 @@ class Browser(
                 menu?.dismiss()
                 if (visible) {
                     when {
-                        error != null && !transcode &&
+                        error != null && (error.compatibility || error == PlaybackFailure.PREMATURE) && !transcode &&
                             (!playbackStarted || stream.strm || stream.dolbyVision != null ||
                                 stream.discDirectory || stream.discPlaylist || stream.discImage) &&
                             stream.method != "Transcode" ->

@@ -103,7 +103,7 @@ internal fun Activity.showPlayer(
     information: (String, String) -> Unit,
     pickSubtitle: ((android.net.Uri?) -> Unit) -> Unit,
     prompt: (String, Boolean, (String) -> Unit) -> Unit,
-    onClose: (Boolean, String?, Long) -> Unit,
+    onClose: (Boolean, PlaybackFailure?, Long) -> Unit,
     stopped: ((Video) -> Unit)? = null,
     hasQueue: Boolean = false,
     neighbors: (((Boolean, Boolean) -> Unit) -> java.util.concurrent.Future<*>?)? = null,
@@ -124,6 +124,7 @@ internal fun Activity.showPlayer(
     changeAngle: ((Int, Long) -> Unit)? = null,
     discTitles: Boolean = false,
     onStarted: (() -> Unit)? = null,
+    explicitKernel: String? = null,
     prepareNext: (() -> java.util.concurrent.Future<*>)? = null,
     panel: (String, List<Pair<String, () -> Unit>>, ((Long) -> Unit) -> Unit) -> Unit
 ): Dialog {
@@ -198,7 +199,7 @@ internal fun Activity.showPlayer(
     val handler = Handler(Looper.getMainLooper())
     var started = false
     var nextPrefetch: java.util.concurrent.Future<*>? = null
-    var failure: String? = null
+    var failure: PlaybackFailure? = null
     var locallyCompleted = false
     var ended = false
     var released = false
@@ -630,7 +631,7 @@ internal fun Activity.showPlayer(
             val premature = stream.strm && stream.method != "Transcode" && video.durationMs > 0 &&
                 video.durationMs - player.currentPosition > maxOf(10_000L, video.durationMs / 20)
             if (!started || premature) {
-                failure = if (premature) "STRM 播放提前结束" else "媒体尚未起播便已结束"
+                failure = PlaybackFailure.PREMATURE
             } else {
                 sampleProgress()
                 ended = naturalMs > 0L
@@ -648,10 +649,10 @@ internal fun Activity.showPlayer(
     }
     player.failed = failed@{ message ->
         if (released) return@failed
-        failure = message
+        failure = message.takeUnless { it == PlaybackFailure.CANCELLED }
         dialog.dismiss()
     }
-    player.start()
+    player.start(explicitKernel)
     controls.updateBuffering(player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
     dialog.show()
     remoteControl(RemotePlayback({

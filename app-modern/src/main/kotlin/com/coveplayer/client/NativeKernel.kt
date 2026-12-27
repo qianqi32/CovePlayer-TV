@@ -90,6 +90,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     @Volatile override var embeddedSubtitleDelayMs = 0L
         private set
     @Volatile private var runtimeDetails = ""
+    override val outputReady get() = videoHeight == 0 || lastFrame > 0L
     private var lastFrame = 0L
     private var frozenSince = 0L
     private var pollCount = 0
@@ -167,6 +168,8 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     private fun openSurface(surface: Surface, width: Int, height: Int) {
         stopSurface()
         activeSurface = surface
+        lastFrame = 0L
+        frozenSince = 0L
         val owner = generation
         pendingSeek = null
         val position = currentPosition
@@ -196,13 +199,13 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         if (opened) {
                             if (name == "MPV") assOverride(assMode)
                             poll(true)
-                        } else failed("无法启动解码器")
+                        } else failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
                     }
                 }
             } catch (_: LinkageError) {
-                main.post { if (owner == generation) failed("原生库加载失败") }
-            } catch (_: IOException) {
-                main.post { if (owner == generation) failed("无法打开媒体通道") }
+                main.post { if (owner == generation) failed(PlaybackFailure.INIT) }
+            } catch (error: IOException) {
+                main.post { if (owner == generation) failed(PlaybackFailure.classify(error)) }
             }
         }
     }
@@ -225,7 +228,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 val selected = preferredTracks[type]?.takeIf { it in labels.indices || !audioTrack && it == -1 }
                     ?: if (audioTrack && labels.isNotEmpty()) 0 else -1
                 if (labels.isNotEmpty() && !NativeBridge.select(handle, audioTrack, selected)) {
-                    main.post { if (owner == generation) failed("无法初始化轨道") }
+                    main.post { if (owner == generation) failed(PlaybackFailure.UNKNOWN) }
                     return@post
                 }
                 labels.mapIndexed { index, parts ->
@@ -240,8 +243,9 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                 if (owner != generation) return@update
                 val now = SystemClock.elapsedRealtime()
                 val before = playbackState
+                val hadFrame = lastFrame > 0L
                 when (result[0]) {
-                    -1L -> return@update failed("媒体读取或解码失败")
+                    -1L -> return@update failed(relay?.upstreamFailure ?: PlaybackFailure.UNKNOWN)
                     2L -> {
                         if (duration > 0) currentPosition = duration
                         playbackState = Player.STATE_ENDED
@@ -255,7 +259,10 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         if (!initial && before == Player.STATE_READY && playWhenReady && pendingSeek == null &&
                             result[1] - currentPosition in 1..4000 && videoHeight > 0 && result[4] == lastFrame) {
                             if (frozenSince == 0L) frozenSince = now
-                            if (now - frozenSince >= 10000) return@update failed("视频帧停滞超过 10 秒")
+                            if (now - frozenSince >= 10000) {
+                                TvDiagnostics.record("$name · 画面停滞 帧=$lastFrame 进度增量=${result[1] - currentPosition} ms")
+                                return@update failed(if (lastFrame == 0L) PlaybackFailure.FIRST_FRAME else PlaybackFailure.STALL)
+                            }
                         } else frozenSince = 0L
                         lastFrame = result[4]
                         currentPosition = pendingSeek ?: result[1].coerceAtLeast(0)
@@ -271,11 +278,11 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         pendingSeek?.let { seekTo(it) }
                     }
                     else -> {
-                        if (now - lastReady > 30000) return@update failed("缓冲超时")
+                        if (now - lastReady > 30000) return@update failed(relay?.upstreamFailure ?: PlaybackFailure.TIMEOUT)
                         playbackState = Player.STATE_BUFFERING
                     }
                 }
-                if (before != playbackState || initial && ready) changed()
+                if (before != playbackState || initial && ready || !hadFrame && lastFrame > 0L) changed()
                 main.postDelayed({ if (owner == generation) poll(initial && !ready) }, 200)
             }
         }
@@ -314,7 +321,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         pendingSeek = null
         val owner = generation
         worker.post {
-            if (!NativeBridge.seek(handle, position)) main.post { if (owner == generation) failed("无法定位") }
+            if (!NativeBridge.seek(handle, position)) main.post { if (owner == generation) failed(PlaybackFailure.UNKNOWN) }
         }
     }
 
@@ -358,7 +365,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         val owner = generation
         worker.post {
             if (handle != 0L && !NativeBridge.select(handle, type == C.TRACK_TYPE_AUDIO, index)) {
-                main.post { if (owner == generation) failed("切换轨道失败") }
+                main.post { if (owner == generation) failed(PlaybackFailure.UNKNOWN) }
             }
         }
     }
