@@ -80,15 +80,17 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
             val socket = try { listener.accept() } catch (_: SocketTimeoutException) { continue }
             client = socket
             try {
-                socket.use {
-                    if (listener.isClosed) return null
-                    if (it.inetAddress.isSiteLocalAddress) {
-                        it.soTimeout = 4000
-                        try { request(it)?.let { account -> return account } }
-                        catch (_: IOException) { /* 手机浏览器可能提前断开连接。 */ }
-                    }
+                if (listener.isClosed) return null
+                if (socket.inetAddress.isSiteLocalAddress) {
+                    socket.soTimeout = 4000
+                    request(socket)?.let { return it }
                 }
-            } finally { client = null }
+            } catch (_: IOException) {
+                // 手机浏览器可能提前断开连接。
+            } finally {
+                client = null
+                socket.close()
+            }
         }
         return null
     }

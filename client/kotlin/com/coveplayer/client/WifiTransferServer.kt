@@ -27,17 +27,18 @@ internal class WifiTransferServer(address: Inet4Address, private val directory: 
                 return
             }
             connection = socket
-            socket.use {
-                if (listener.isClosed || !socket.inetAddress.isSiteLocalAddress) return@use
+            try {
+                if (listener.isClosed || !socket.inetAddress.isSiteLocalAddress) continue
                 socket.soTimeout = 15000
-                try {
-                    handle(socket)
-                } catch (error: Exception) {
-                    status = if (error is IllegalArgumentException) error.message ?: "请求无效" else "传输中断，请重试"
-                    runCatching { respond(socket, status, "400 Bad Request") }
-                }
+                handle(socket)
+            } catch (error: Exception) {
+                status = if (error is IllegalArgumentException) error.message ?: "请求无效" else "传输中断，请重试"
+                runCatching { respond(socket, status, "400 Bad Request") }
+            } finally {
+                // API 17 的 Socket 未实现 Closeable，不能使用 use。
+                connection = null
+                socket.close()
             }
-            connection = null
         }
     }
 
