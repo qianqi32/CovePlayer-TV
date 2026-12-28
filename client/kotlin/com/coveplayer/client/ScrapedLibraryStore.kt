@@ -112,7 +112,9 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
     private val seasons = mutableMapOf<Pair<Int, Int>, Map<Int, String>>()
     private var count = 0
     private var skipped = 0
-    private var errors = 0
+    private var traversalErrors = 0
+    private var fileErrors = 0
+    private val errors get() = traversalErrors + fileErrors
     private val db get() = store.writableDatabase
 
     fun scan(): String {
@@ -121,7 +123,7 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
             while (it.moveToNext()) previous[it.getString(0)] = it.getString(1)
         }
         visit(root, 0, null, root.name, emptyMap())
-        if (!cancelled && errors == 0) {
+        if (!cancelled && traversalErrors == 0) {
             db.beginTransaction()
             try {
                 for (id in previous.keys) db.delete("files", "root=? AND id=?", arrayOf(root.key, id))
@@ -141,14 +143,14 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
 
     private fun visit(folder: Entry, depth: Int, inherited: JSONObject?, parent: String, inheritedArt: Map<String, Entry>) {
         if (stop() || !visited.add(folder.key)) return
-        if (depth > 48) { errors++; return }
+        if (depth > 48) { traversalErrors++; return }
         progress = "已扫描 $count · ${folder.name}"
-        val entries = try { local.children(folder, scraping = true) } catch (_: Exception) { errors++; return }
+        val entries = try { local.children(folder, scraping = true) } catch (_: Exception) { traversalErrors++; return }
         val assets = entries.filterNot { it.folder }.associateBy { it.name.lowercase() }
         val sharedArt = if ("tvshow.nfo" in assets || entries.any { it.folder && it.name.equals("BDMV", true) })
             assets.filterKeys { it.substringBeforeLast('.') in listOf("poster", "fanart", "logo", "folder", "movie") } else inheritedArt
         val show = assets["tvshow.nfo"]?.let {
-            try { parseNfo(local.readAsset(it)) } catch (_: Exception) { errors++; null }
+            try { parseNfo(local.readAsset(it)) } catch (_: Exception) { fileErrors++; null }
         } ?: inherited
         val disc = entries.firstOrNull { it.name.startsWith("蓝光主标题 ·") }
             ?: entries.firstOrNull { it.name.startsWith("蓝光片段 ·") }
@@ -172,34 +174,68 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
                 it.moveToFirst()
                 JSONObject(it.getString(0))
             }
-            if (saved?.optBoolean("manual") == true) { skipped++; continue }
             var signature = ""
             try {
-                val bytes = nfo?.let { local.readAsset(it) }
                 val pictures = listOf("poster", "fanart", "logo").map { type ->
                     val names = listOf("$stem-$type", type) + if (type == "poster") listOf(stem, "folder") else emptyList()
                     names.firstNotNullOfOrNull { name -> listOf("jpg", "png", "webp", "jpeg").firstNotNullOfOrNull { assets["$name.$it"] ?: sharedArt["$name.$it"] } }
                 }
+                if (saved?.optBoolean("manual") == true) {
+                    // 纠错锁定匹配结果，图片仍可从源目录恢复。
+                    val before = artworkKeys.map { saved.optString(it) }
+                    loadArtwork(saved, pictures, repair = true)
+                    if (stop()) return
+                    if (before != artworkKeys.map { saved.optString(it) }) {
+                        db.execSQL("UPDATE files SET payload=? WHERE root=? AND id=?",
+                            arrayOf(saved.toString(), root.key, file.key))
+                    }
+                    skipped++
+                    continue
+                }
+                val bytes = nfo?.let { local.readAsset(it) }
                 val stamps = (pictures + file).map { entry ->
                     if (entry?.uri?.scheme == "file") File(entry.uri.path!!).let { "${it.lastModified()}-${it.length()}" } else entry?.key
                 }
                 signature = "${bytes?.contentHashCode()}-$show-$stamps-${file.name}"
                 if (saved != null) {
                     if (old == signature && !saved.has("issue") &&
-                        listOf("poster", "background", "logo").none { key ->
+                        artworkKeys.none { key ->
                             val uri = Uri.parse(saved.optString(key))
                             uri.scheme == "file" && !File(uri.path!!).exists()
                         }) { skipped++; continue }
                 }
                 enrich(file, data, show, bytes?.let(::parseNfo), pictures)
             } catch (_: Exception) {
-                errors++
-                if (saved != null && !saved.has("issue")) continue
+                fileErrors++
+                if (saved != null && (saved.optBoolean("manual") || !saved.has("issue"))) continue
                 data.put("issue", "附件或元数据异常")
             }
             if (stop()) return
             db.execSQL("INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?)", arrayOf(root.key, file.key,
                 file.uri.toString(), file.name, file.source, folder.uri.toString(), signature, data.toString()))
+        }
+    }
+
+    private val artworkKeys = listOf("poster", "background", "logo")
+
+    private fun loadArtwork(data: JSONObject, pictures: List<Entry?>, repair: Boolean = false) {
+        pictures.forEachIndexed { index, asset ->
+            if (asset == null) return@forEachIndexed
+            val key = artworkKeys[index]
+            val current = Uri.parse(data.optString(key))
+            if (repair && current.toString().isNotBlank() && (current.scheme != "file" || File(current.path.orEmpty()).exists())) {
+                return@forEachIndexed
+            }
+            val uri = if (asset.uri.scheme == "file") asset.uri else {
+                artwork.mkdirs()
+                val dest = File(artwork, UUID.nameUUIDFromBytes(asset.key.toByteArray()).toString() + ".jpg")
+                if (!dest.exists()) {
+                    val temp = File.createTempFile("cover", null, artwork)
+                    try { temp.writeBytes(local.readAsset(asset)); check(temp.renameTo(dest)) } finally { temp.delete() }
+                }
+                Uri.fromFile(dest)
+            }
+            data.put(key, uri.toString())
         }
     }
 
@@ -216,26 +252,14 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
             if (info?.optString(key).orEmpty().isNotBlank()) data.put(key, info!!.get(key))
         }
         if (nfo != null) data.put("nfo", nfo)
-        pictures.forEachIndexed { index, asset ->
-            if (asset == null) return@forEachIndexed
-            val uri = if (asset.uri.scheme == "file") asset.uri else {
-                artwork.mkdirs()
-                val dest = File(artwork, UUID.nameUUIDFromBytes(asset.key.toByteArray()).toString() + ".jpg")
-                if (!dest.exists()) {
-                    val temp = File.createTempFile("cover", null, artwork)
-                    try { temp.writeBytes(local.readAsset(asset)); check(temp.renameTo(dest)) } finally { temp.delete() }
-                }
-                Uri.fromFile(dest)
-            }
-            data.put(listOf("poster", "background", "logo")[index], uri.toString())
-        }
+        loadArtwork(data, pictures)
         val title = data.getString("title")
         if (listOf("poster", "overview", "people", "year").any { data.optString(it).isBlank() }) {
             val key = listOf(title, data.optString("year"), episode > 0, data.optInt("tmdb"))
             if (key !in works) works[key] = try {
                 metadata.scrape(local.video(file, 0, null).copy(title = title, series = episode > 0,
                     year = data.optString("year"), tmdbId = data.optInt("tmdb")))
-            } catch (_: Exception) { errors++; null }
+            } catch (_: Exception) { fileErrors++; null }
             val result = works[key]
             if (result != null) {
                 for (field in result.keys()) if (data.optString(field).isBlank() || field == "title" && info == null)
@@ -248,7 +272,7 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
         if (episode > 0 && id > 0 && data.optString("episodeName").isBlank() && !stop()) {
             val season = data.getInt("season")
             val names = seasons.getOrPut(id to season) {
-                try { metadata.season(id, season) } catch (_: Exception) { errors++; emptyMap() }
+                try { metadata.season(id, season) } catch (_: Exception) { fileErrors++; emptyMap() }
             }
             data.put("episodeName", names[episode])
         }
