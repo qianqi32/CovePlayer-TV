@@ -6,6 +6,7 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import android.os.Handler
 import android.os.Looper
+import com.coveplayer.core.HttpsOrigin
 import com.coveplayer.core.ServerError
 import okhttp3.Call
 import okhttp3.MediaType
@@ -30,8 +31,7 @@ internal class TranslationProfile(val data: JSONObject) {
     init {
         val uri = java.net.URI(base)
         require(uri.host != null && uri.userInfo == null && uri.query == null && uri.fragment == null)
-        require(uri.scheme == "https" || uri.scheme == "http" && android.util.Patterns.IP_ADDRESS.matcher(uri.host).matches() &&
-            java.net.InetAddress.getByName(uri.host).isSiteLocalAddress)
+        require(uri.scheme == "https" || uri.scheme == "http" && HttpsOrigin.isLanAddress(uri.host))
         require(listOf(name, model, target).all { it.length in 1..100 } && key.length in 1..1024)
         require(batch in 1..40 && workers in 1..4)
     }
@@ -56,7 +56,10 @@ internal class TranslationProfile(val data: JSONObject) {
         private val client = http.newBuilder().followRedirects(false).retryOnConnectionFailure(false)
             .callTimeout(45, TimeUnit.SECONDS).build()
         fun all(context: Context) = context.getSharedPreferences("subtitle-profiles", Context.MODE_PRIVATE).all.values
-            .map { TranslationProfile(JSONObject(it as String)) }.sortedBy { it.name }
+            .mapNotNull { value ->
+                if (value !is String) return@mapNotNull null
+                runCatching { TranslationProfile(JSONObject(value)) }.getOrNull()
+            }.sortedBy { it.name }
     }
 }
 
@@ -150,7 +153,10 @@ internal class TranslationJob(private val context: Context, private val profile:
                 if (source.request(1048577)) throw ServerError("翻译响应过大")
                 val raw = JSONObject(source.readUtf8()).getJSONArray("choices").getJSONObject(0)
                     .getJSONObject("message").getString("content").trim()
-                val result = JSONArray(raw.removePrefix("```json").removeSuffix("```").trim())
+                val start = raw.indexOf('[')
+                val end = raw.lastIndexOf(']')
+                if (start < 0 || end <= start) throw ServerError("翻译结果缺少 JSON 数组，请检查模型返回格式")
+                val result = JSONArray(raw.substring(start, end + 1))
                 require(result.length() == indices.size)
                 return indices.mapIndexed { i, index -> index to (result.get(i) as String).also { require(it.isNotBlank()) } }.toMap()
             }

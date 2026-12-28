@@ -8,6 +8,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import com.coveplayer.core.HttpsOrigin
 import com.coveplayer.core.Stream
 import okhttp3.Request
 import java.util.concurrent.TimeUnit
@@ -18,7 +19,7 @@ internal fun frameReader(context: Context, stream: Stream, all: Boolean): ((Long
     if (!local && (stream.method !in listOf("DirectPlay", "DirectStream", "WebDAV") || uri.scheme !in listOf("http", "https"))) return null
     if (!local && !all) {
         val host = uri.host ?: return null
-        if (!android.util.Patterns.IP_ADDRESS.matcher(host).matches() || !java.net.InetAddress.getByName(host).isSiteLocalAddress) return null
+        if (!HttpsOrigin.isLanAddress(host)) return null
     }
     return { at ->
         val retriever = MediaMetadataRetriever()
