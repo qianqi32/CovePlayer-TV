@@ -7,7 +7,7 @@ import com.coveplayer.core.HttpsOrigin
 import java.net.Inet4Address
 
 internal class ServerForm(private val open: (Inet4Address, () -> Unit) -> PhoneSetup) {
-    data class Scan(val message: String, val code: Bitmap? = null, val origin: String = "", val multiple: Boolean = false)
+    data class Scan(val message: String, val code: Bitmap? = null, val origin: String = "", val multiple: Boolean = false, val pairCode: String = "")
     var scan = Scan("正在获取局域网地址…")
         private set(value) {
             field = value
@@ -76,14 +76,14 @@ internal class ServerForm(private val open: (Inet4Address, () -> Unit) -> PhoneS
                 val index = addresses.indexOf(previous)
                 val ip = addresses[if (index < 0) 0 else (index + if (next) 1 else 0) % addresses.size]
                 open(ip) {
-                    main.post { if (owner == generation) scan = scan.copy(message = "手机已连接，请在手机上填写") }
+                    main.post { if (owner == generation) scan = scan.copy(message = "已连接，请在浏览器填写") }
                 }.use { setup ->
                     val bitmap = setup.code()
                     main.post {
                         if (owner != generation) setup.close() else {
                             selected = ip
                             listener = setup
-                            scan = Scan("等待手机连接", bitmap, setup.origin, addresses.size > 1)
+                            scan = Scan("扫码或在浏览器输入配对码", bitmap, setup.origin, addresses.size > 1, setup.pairCode)
                         }
                     }
                     setup.receive()

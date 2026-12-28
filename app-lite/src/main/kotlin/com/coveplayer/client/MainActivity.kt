@@ -100,7 +100,7 @@ class MainActivity : Activity(), LocalPosterPresenter {
         listOf(server, name, password, alias).forEach { it.addTextChangedListener(watcher) }
         form.bind({ scan ->
             findViewById<ImageView>(R.id.loginCode).setImageBitmap(scan.code)
-            findViewById<TextView>(R.id.loginScan).text = listOf(scan.origin, scan.message).filter { it.isNotEmpty() }.joinToString("\n")
+            findViewById<TextView>(R.id.loginScan).text = listOf(scan.origin, scan.pairCode.takeIf { it.isNotEmpty() }?.let { "配对码 $it" }.orEmpty(), scan.message).filter { it.isNotEmpty() }.joinToString("\n")
             network.visibility = if (scan.multiple) View.VISIBLE else View.GONE
         }) { address, account ->
             server.setText(address)

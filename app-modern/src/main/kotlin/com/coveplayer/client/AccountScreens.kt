@@ -79,14 +79,14 @@ internal fun Login(browser: Browser, adding: Boolean, status: String) {
         Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(22.dp)) {
             Column(Modifier.width(340.dp).fillMaxHeight().then(card), horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween) {
-                Text("用手机扫码添加", color = TvColors.Text, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-                Text("请将手机与电视连接到同一可信局域网", fontSize = 12.sp, color = TvColors.TextSecondary)
+                Text("扫码或用浏览器添加", color = TvColors.Text, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                Text("请将设备与电视连接到同一可信局域网", fontSize = 12.sp, color = TvColors.TextSecondary)
                 Box(Modifier.size(if (scan.multiple && !adding) 152.dp else 176.dp).clip(TvShapes.Md).background(TvColors.SurfaceRaised), contentAlignment = Alignment.Center) {
                     val code = scan.code
                     if (code != null) Image(code.asImageBitmap(), "扫码填写服务器", Modifier.fillMaxSize())
                     else TvButton("刷新二维码") { form.refresh() }
                 }
-                if (scan.origin.isNotEmpty()) Text(scan.origin, fontSize = 14.sp, color = TvColors.Text)
+                if (scan.origin.isNotEmpty()) Text("${scan.origin}  配对码 ${scan.pairCode}", fontSize = 13.sp, color = TvColors.Text)
                 Text(scan.message, color = TvColors.TextSecondary, fontSize = 12.sp, maxLines = 1)
                 if (scan.multiple) TvButton("切换网卡") { form.refresh(next = true) }
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

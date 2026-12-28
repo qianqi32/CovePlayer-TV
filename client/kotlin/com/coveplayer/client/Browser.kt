@@ -882,9 +882,12 @@ class Browser(
                 if (visible && menu === dialog) choices("二维码已过期", listOf("重新生成" to ::phoneSetup))
             }
         }
-        panel("手机扫码配置 · 2 分钟有效", listOf("取消" to { closePhone() }),
-            description = "手机与电视需在同一可信局域网。进入手机工作台后，电视会关闭此二维码并继续接受遥控指令。",
-            qr = qr, onDismiss = {
+        val address = TextView(activity).apply {
+            setTextColor(TvDesign.TEXT)
+            gravity = Gravity.CENTER
+        }
+        panel("浏览器遥控与配置 · 2 分钟有效", listOf("取消" to { closePhone() }),
+            status = address, qr = qr, onDismiss = {
                 handler.removeCallbacks(expire)
                 if (listener?.paired != true && phoneSession === listener) closePhone()
             })
@@ -905,7 +908,9 @@ class Browser(
                         if (visible && dialog.isShowing && menu === dialog) {
                             listener = setup
                             phoneSession = setup
-                            qr.contentDescription = "手机工作台地址 ${setup.url}"
+                            address.text = "${setup.origin}   配对码 ${setup.pairCode}\n" +
+                                "同一可信局域网内，手机扫码直接进入；电脑或平板浏览器打开上方地址并输入配对码即可遥控与配置。"
+                            qr.contentDescription = "扫码打开工作台"
                             qr.setImageBitmap(bitmap)
                         } else setup.close()
                     }
@@ -1100,6 +1105,7 @@ class Browser(
                     when (action) {
                         "play" -> playback.play()
                         "pause" -> playback.pause()
+                        "toggle" -> if (state.state == "PLAYING" || state.state == "TRANSITIONING") playback.pause() else playback.play()
                         "stop" -> playback.stop()
                         "previous", "next" -> if (!playback.episode(action == "next")) return@phoneMain PhoneReply("当前媒体没有上一集或下一集")
                         "rewind", "forward", "seek" -> {

@@ -8,7 +8,7 @@
         android:gravity="center" android:baselineAligned="false">
         <LinearLayout android:layout_width="0dp" android:layout_weight="4" android:layout_height="match_parent"
             android:orientation="vertical" android:gravity="center" android:padding="12dp" android:background="@drawable/bg_panel">
-            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="用手机扫码添加"
+            <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="扫码或用浏览器添加"
                 android:textSize="18sp" android:textStyle="bold" android:textColor="#FFFFFF" />
             <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="请连接到同一可信局域网"
                 android:textSize="12sp" android:textColor="#BEBEC4" />
