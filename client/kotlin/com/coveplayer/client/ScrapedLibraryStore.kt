@@ -69,6 +69,18 @@ internal class ScrapedLibraryStore(context: Context) : SQLiteOpenHelper(context.
         }
     }
 
+    fun removeRoot(root: String) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            db.delete("files", "root=?", arrayOf(root))
+            db.delete("roots", "id=?", arrayOf(root))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     fun files(root: String) = readableDatabase.rawQuery(
         "SELECT uri,name,source,folder,payload FROM files WHERE root=? ORDER BY name", arrayOf(root)).use { rows ->
         buildList {

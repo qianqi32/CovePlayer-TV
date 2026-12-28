@@ -2009,7 +2009,18 @@ class Browser(
         panel(root.name, listOf(
             "海报墙" to { scrapedWall(root) },
             "匹配管理与纠错" to { scrapedWall(root, true) },
-            "增量重扫" to { scanLibrary(root) }
+            "增量重扫" to { scanLibrary(root) },
+            "移除刮削目录" to {
+                if (activeScan?.root?.key == root.key) {
+                    information("移除刮削目录", "此目录正在扫描，请等待扫描结束后再移除")
+                } else {
+                    confirmDanger("移除刮削目录", "移除「${root.name}」及其刮削索引？原视频和附件会保留。", "移除") {
+                        submit("正在移除刮削目录…", { scraped.removeRoot(root.key) }, recover = {
+                            information("移除刮削目录失败", it)
+                        }) { scrapedLibraries() }
+                    }
+                }
+            }
         ), back = ::scrapedLibraries)
     }
 
