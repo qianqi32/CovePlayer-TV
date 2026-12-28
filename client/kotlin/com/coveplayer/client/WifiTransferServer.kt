@@ -71,16 +71,19 @@ internal class WifiTransferServer(address: Inet4Address, private val directory: 
             status = "手机已连接，等待上传"
             return respond(socket, page, html = true)
         }
+        val origin = fields["origin"]
         require(request.first() == "POST" && "transfer-encoding" !in fields &&
-            fields["origin"]?.let { it == "http://$host" } != false) { "请求无效" }
+            (origin == null || origin.equals("null", true) || origin.equals("http://$host", true))) { "请求无效" }
         require(attempts < 6) { "尝试过多，请重新开启传片" }
         if (fields["x-pair-code"] != code) {
             attempts++
             throw IllegalArgumentException("配对码不正确")
         }
-        val type = fields["content-type"].orEmpty()
-        val boundary = type.substringAfter("boundary=", "").trim('"')
-        require(type.startsWith("multipart/form-data;") && boundary.matches(Regex("[a-zA-Z0-9._-]{1,100}"))) { "上传格式无效" }
+        val type = fields["content-type"].orEmpty().split(';')
+        val boundary = type.drop(1).singleOrNull { it.substringBefore('=').trim().equals("boundary", true) }
+            ?.substringAfter('=', "")?.trim()?.removeSurrounding("\"").orEmpty()
+        require(type.first().trim().equals("multipart/form-data", true) &&
+            boundary.matches(Regex("[a-zA-Z0-9._-]{1,100}"))) { "上传格式无效" }
         val before = consumed
         require(line() == "--$boundary") { "无效文件边界" }
         val part = headers()["content-disposition"].orEmpty()
@@ -99,7 +102,7 @@ internal class WifiTransferServer(address: Inet4Address, private val directory: 
         val data = body.toByteArray()
         val type = if (html) "text/html" else "text/plain"
         val head = "HTTP/1.1 $result\r\nContent-Type: $type; charset=utf-8\r\nContent-Length: ${data.size}\r\n" +
-            "Connection: close\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n\r\n"
+            "Connection: close\r\nReferrer-Policy: same-origin\r\nCache-Control: no-store\r\nX-Frame-Options: DENY\r\n\r\n"
         socket.getOutputStream().apply { write(head.toByteArray()); write(data); flush() }
     }
 
