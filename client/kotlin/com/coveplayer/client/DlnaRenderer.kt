@@ -160,15 +160,16 @@ internal class DlnaRenderer(context: Context, private val name: String, id: Stri
             val socket = try { http.accept() } catch (_: IOException) { return }
             synchronized(connections) { if (closed) { socket.close(); return }; connections.add(socket) }
             try {
-                socket.use { peer ->
-                    if (interfaceAddress(peer.inetAddress) == null) return@use
-                    peer.soTimeout = 3000
-                    request(peer)
-                }
+                if (interfaceAddress(socket.inetAddress) == null) continue
+                socket.soTimeout = 3000
+                request(socket)
             } catch (_: IOException) {
             } catch (_: Exception) {
                 // 单个无效的控制报文不能影响局域网接收服务。
-            } finally { synchronized(connections) { connections.remove(socket) } }
+            } finally {
+                runCatching { socket.close() }
+                synchronized(connections) { connections.remove(socket) }
+            }
         }
     }
 
@@ -284,7 +285,8 @@ internal class DlnaRenderer(context: Context, private val name: String, id: Stri
                 if (xml != sub.last) {
                     val target = sub.callback
                     val port = target.port.takeIf { it > 0 } ?: 80
-                    Socket().use { client ->
+                    val client = Socket()
+                    try {
                         client.connect(InetSocketAddress(target.host, port), 1200)
                         client.soTimeout = 1200
                         val body = xml.toByteArray(Charsets.UTF_8)
@@ -292,6 +294,8 @@ internal class DlnaRenderer(context: Context, private val name: String, id: Stri
                         val header = "NOTIFY $path HTTP/1.1\r\nHOST: ${target.host}:$port\r\nCONTENT-TYPE: text/xml; charset=utf-8\r\nCONTENT-LENGTH: ${body.size}\r\nNT: upnp:event\r\nNTS: upnp:propchange\r\nSID: ${sub.sid}\r\nSEQ: ${sub.sequence}\r\nCONNECTION: close\r\n\r\n"
                         client.getOutputStream().apply { write(header.toByteArray(Charsets.US_ASCII)); write(body); flush() }
                         if (!readLine(BufferedInputStream(client.getInputStream())).contains(" 200 ")) throw IOException("事件未接收")
+                    } finally {
+                        runCatching { client.close() }
                     }
                     sub.last = xml
                     sub.sequence = if (sub.sequence == 4294967295L) 1 else sub.sequence + 1

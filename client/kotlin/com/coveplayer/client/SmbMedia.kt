@@ -106,14 +106,20 @@ internal class SmbMedia(user: String, password: String) {
         }
 
         private fun probeTcp(address: String): Boolean = try {
-            Socket().use { socket -> socket.connect(InetSocketAddress(address, 445), 220) }
+            val socket = Socket()
+            try {
+                socket.connect(InetSocketAddress(address, 445), 220)
+            } finally {
+                runCatching { socket.close() }
+            }
             true
         } catch (_: IOException) { false } catch (_: SecurityException) { false }
 
         private fun probeNetBiosName(address: String): String? = try {
             val query = byteArrayOf(0x12, 0x34, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0) +
                 byteArrayOf(0x20) + encodeNetBiosName() + byteArrayOf(0, 0, 0x21, 0, 1)
-            DatagramSocket().use { socket ->
+            val socket = DatagramSocket()
+            try {
                 socket.soTimeout = 220
                 socket.connect(InetSocketAddress(address, 137))
                 socket.send(DatagramPacket(query, query.size))
@@ -121,6 +127,8 @@ internal class SmbMedia(user: String, password: String) {
                 val packet = DatagramPacket(response, response.size)
                 socket.receive(packet)
                 parseNetBiosName(response, packet.length)
+            } finally {
+                runCatching { socket.close() }
             }
         } catch (_: IOException) { null } catch (_: SecurityException) { null }
 

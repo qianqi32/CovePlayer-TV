@@ -32,10 +32,11 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
                             clients.add(socket)
                             workers.execute {
                                 try {
-                                    socket.use { serve(it) }
+                                    serve(socket)
                                 } catch (_: IOException) {
                                     // 定位时内核会主动断开旧连接，读取失败也由内核按中断的响应处理。
                                 } finally {
+                                    runCatching { socket.close() }
                                     synchronized(clients) { clients.remove(socket) }
                                 }
                             }

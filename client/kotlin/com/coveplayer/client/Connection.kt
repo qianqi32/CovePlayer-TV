@@ -186,7 +186,8 @@ internal fun <T> atStage(stage: String, action: () -> T): T = try {
 
 internal fun discoverServers(): Map<String, String> {
     val found = linkedMapOf<String, String>()
-    DatagramSocket().use { socket ->
+    val socket = DatagramSocket()
+    try {
         socket.broadcast = true
         val broadcast = InetAddress.getByName("255.255.255.255")
         for (query in listOf("who is EmbyServer?", "Who is JellyfinServer?")) {
@@ -218,6 +219,8 @@ internal fun discoverServers(): Map<String, String> {
                 uri.userInfo != null || uri.query != null || uri.fragment != null) continue
             found[address] = name.take(80).ifBlank { uri.host }
         }
+    } finally {
+        runCatching { socket.close() }
     }
     return found
 }
