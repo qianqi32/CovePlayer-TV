@@ -14,6 +14,7 @@ import org.json.JSONObject
 // 只保存客户端展示模型。原始响应可能带有临时播放地址、请求头或服务器文件路径。
 internal data class MediaSnapshot(val page: Page = Page(emptyList(), false), val folders: List<Folder> = emptyList()) {
     fun encode(): String = JSONObject().apply {
+        put("schema", SCHEMA)
         put("folders", JSONArray(folders.map {
             JSONObject().put("id", it.id).put("name", it.name).put("type", it.collectionType).put("image", it.image)
         }))
@@ -23,8 +24,14 @@ internal data class MediaSnapshot(val page: Page = Page(emptyList(), false), val
     }.toString()
 
     companion object {
+        private const val SCHEMA = 2
+
         fun decode(value: String): MediaSnapshot {
             val data = JSONObject(value)
+            // 旧视频快照缺少选轨指纹，交由 MediaCache 按缓存未命中重新拉取。
+            if (data.optInt("schema") < SCHEMA && data.getJSONArray("videos").length() > 0) {
+                throw org.json.JSONException("媒体快照需要更新")
+            }
             val videos = data.list("videos") { it.video() }
             val folders = data.list("folders") {
                 Folder(it.getString("id"), it.getString("name"), it.optString("type", ""), it.optional("image"))
@@ -40,9 +47,12 @@ private fun <T> JSONObject.list(key: String, read: (JSONObject) -> T): List<T> {
 }
 
 private fun Video.snapshot(): JSONObject {
-    fun tracks(values: List<Track>) = JSONArray(values.map { JSONObject().put("index", it.index).put("label", it.label) })
+    fun tracks(values: List<Track>) = JSONArray(values.map {
+        JSONObject().put("index", it.index).put("label", it.label).put("language", it.language).put("codec", it.codec)
+    })
     return JSONObject().apply {
         put("id", id).put("title", title).put("poster", poster).put("series", series)
+        put("originalTitle", originalTitle)
         put("favorite", favorite).put("position", positionMs).put("played", played)
         put("overview", overview).put("metadata", metadata).put("background", background)
         put("seriesId", seriesId).put("seasonId", seasonId).put("duration", durationMs)
@@ -53,6 +63,8 @@ private fun Video.snapshot(): JSONObject {
         put("premiere", premiereDate).put("kind", kind).put("episodeCount", episodeCount)
         put("sources", JSONArray(sources.map {
             JSONObject().put("id", it.id).put("name", it.name).put("format", it.format)
+                .put("resolution", it.resolution).put("bitrate", it.bitrate).put("range", it.range)
+                .put("codec", it.codec).put("fps", it.fps.takeIf { fps -> fps.isFinite() } ?: 0.0)
                 .put("audio", tracks(it.audio)).put("subtitles", tracks(it.subtitles))
         }))
         put("credits", JSONArray(credits.map {
@@ -74,10 +86,13 @@ private fun Video.snapshot(): JSONObject {
 private fun JSONObject.optional(key: String) = if (isNull(key)) null else getString(key)
 
 private fun JSONObject.video(): Video {
-    fun JSONObject.tracks(key: String) = list(key) { Track(it.getInt("index"), it.getString("label")) }
+    fun JSONObject.tracks(key: String) = list(key) {
+        Track(it.getInt("index"), it.getString("label"), it.getString("language"), it.getString("codec"))
+    }
     val previews = optJSONObject("trickplay")
     return Video(
         id = getString("id"), title = getString("title"), poster = getString("poster"), series = getBoolean("series"),
+        originalTitle = getString("originalTitle"),
         favorite = getBoolean("favorite"), positionMs = getLong("position"), played = getBoolean("played"),
         overview = getString("overview"), metadata = getString("metadata"), background = optional("background"),
         seriesId = optional("seriesId"), seasonId = optional("seasonId"), durationMs = getLong("duration"),
@@ -88,7 +103,9 @@ private fun JSONObject.video(): Video {
         officialRating = optString("classification"), imdbId = optString("imdb"),
         premiereDate = getString("premiere"), kind = getString("kind"), episodeCount = optInt("episodeCount", 0),
         sources = list("sources") {
-            Version(it.getString("id"), it.getString("name"), it.tracks("audio"), it.tracks("subtitles"), it.getString("format"))
+            Version(it.getString("id"), it.getString("name"), it.tracks("audio"), it.tracks("subtitles"),
+                it.getString("format"), it.getLong("bitrate"), it.getString("resolution"),
+                it.getString("range"), it.getString("codec"), it.getDouble("fps"))
         },
         credits = list("credits") {
             Person(it.getString("id"), it.getString("name"), it.getString("role"), it.getString("bio"),
