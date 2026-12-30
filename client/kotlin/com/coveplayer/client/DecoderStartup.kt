@@ -17,16 +17,20 @@ internal class DecoderStartup(private val prefs: SharedPreferences) {
         }
     }
 
+    private val protectedModes = mutableSetOf<String>()
     private var pending: String? = null
     private var previousTime = 0L
     private var previousPosition = 0L
     private var elapsed = 0L
 
     fun begin(context: Context, name: String): Boolean {
-        if (Build.VERSION.SDK_INT >= 23 && Process.is64Bit()) return false
-        val mode = if (name == EXO) prefs.getString("videoDecoder", "自动") else prefs.nativeDecoder(name)
+        val is64Bit = if (Build.VERSION.SDK_INT >= 23) Process.is64Bit()
+            else Build.VERSION.SDK_INT >= 21 && System.getProperty("os.arch").orEmpty().contains("64")
+        if (is64Bit) return false
+        val mode = if (name == EXO) prefs.getString("videoDecoder", null) ?: "自动" else prefs.nativeDecoder(name)
         if (mode == "软件优先") return false
         val key = "startup-$name-$mode"
+        if (key in protectedModes) return true
         val pid = prefs.getInt(key, 0)
         var failures = prefs.getInt("$key-count", 0)
         if (pid != 0 && pid != Process.myPid()) {
@@ -40,7 +44,8 @@ internal class DecoderStartup(private val prefs: SharedPreferences) {
             if (crashed) failures++
         }
         if (failures >= 2) {
-            prefs.edit().also { reset(it, name, mode ?: "自动") }.apply()
+            protectedModes.add(key)
+            prefs.edit().also { reset(it, name, mode) }.apply()
             return true
         }
         if (prefs.edit().putInt(key, Process.myPid()).putInt("$key-count", failures)

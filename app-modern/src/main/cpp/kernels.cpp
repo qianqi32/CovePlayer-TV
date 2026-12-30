@@ -3,6 +3,7 @@
 #include <mdk/Player.h>
 #include <clocale>
 #include <cstdio>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,7 +62,7 @@ struct Session {
         const auto cache = std::to_string(cacheMiB) + "MiB";
         mpv = mpv_create();
         if (!mpv) return false;
-        int64_t wid = reinterpret_cast<intptr_t>(surface);
+        int64_t wid = static_cast<int64_t>(reinterpret_cast<uintptr_t>(surface));
         if (mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid) < 0) return false;
         const auto size = std::to_string(width) + "x" + std::to_string(height);
         const auto start = std::to_string(position / 1000.0);
@@ -179,6 +180,7 @@ JNIEXPORT jlong JNICALL JNI(open)(JNIEnv* env, jobject, jboolean useMpv, jobject
         jstring configDir, jstring cacheDir, jstring passthroughCodecs, jstring shaderPaths, jstring options) {
     auto s = std::make_unique<Session>();
     s->surface = env->NewGlobalRef(surface);
+    if (!s->surface) return 0;
     s->height = height;
     const char* url = env->GetStringUTFChars(source, nullptr);
     const char* cfg = configDir ? env->GetStringUTFChars(configDir, nullptr) : nullptr;

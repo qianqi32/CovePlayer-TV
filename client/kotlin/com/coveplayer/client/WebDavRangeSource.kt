@@ -98,7 +98,8 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
         }
         val read = try {
             reply.body()?.byteStream()?.read(buffer, offset, count) ?: C.RESULT_END_OF_INPUT
-        } catch (error: java.io.EOFException) {
+        } catch (error: IOException) {
+            if (error !is java.io.EOFException && error !is java.net.ProtocolException) throw error
             throw SocketException("HTTP 媒体连接提前结束").apply { initCause(error) }
         }
         synchronized(this) {

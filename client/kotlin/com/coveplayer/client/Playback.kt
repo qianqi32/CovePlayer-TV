@@ -140,9 +140,11 @@ internal fun Activity.showPlayer(
     }
     // SMB/WebDAV 的随机读取属于当前播放会话，退出时统一释放底层响应，避免跳播后旧请求继续占用线路。
     val sourceLease = if (smb != null || stream.method in setOf("SMB", "WebDAV")) SourceLease() else null
+    val reduced = reducedMemory()
+    val readAhead = if (reduced) 32 * 1024 else 256 * 1024
     val upstream = sourceLease?.wrap(baseUpstream,
-        readAheadBytes = if (stream.method == "WebDAV" && bluRay == null) 256 * 1024 else 0) ?: baseUpstream
-    val prefetchEnabled = settings.getBoolean("prefetch", !reducedMemory())
+        readAheadBytes = if (stream.method == "WebDAV" && bluRay == null) readAhead else 0) ?: baseUpstream
+    val prefetchEnabled = settings.getBoolean("prefetch", !reduced)
     val prefetch = if (bluRay == null) PlaybackPrefetch.open(this, upstream, server, stream, prefetchEnabled, settings.getInt("rangeMiB", 0)) else null
     val cachedUpstream = prefetch?.data ?: upstream
     // 外挂音轨由服务器在 PlaybackInfo 中返回，合并播放时也必须通过同一鉴权数据源。

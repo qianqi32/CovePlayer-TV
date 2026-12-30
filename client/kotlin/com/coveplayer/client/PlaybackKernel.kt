@@ -441,12 +441,12 @@ internal class KernelSession(
         surface.addView(next.view, -1, -1)
         val cover = android.view.View(context).apply { setBackgroundColor(android.graphics.Color.BLACK) }
         surface.addView(cover, -1, -1)
-        val initial = lastPosition
         val deadline = android.os.SystemClock.uptimeMillis() + 4500L
         cover.post(object : Runnable {
             override fun run() {
                 if (released || switching || active !== next) return
-                if (!requestedPlay || next.currentPosition > initial || android.os.SystemClock.uptimeMillis() >= deadline)
+                if (!requestedPlay || next.playbackState == Player.STATE_READY && next.outputReady ||
+                    android.os.SystemClock.uptimeMillis() >= deadline)
                     surface.removeView(cover)
                 else cover.postDelayed(this, 50L)
             }

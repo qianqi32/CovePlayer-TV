@@ -112,7 +112,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     private val main = Handler(Looper.getMainLooper())
     private val available = mutableMapOf<Int, List<AudioSubtitleTrack>>()
     private val selectedTracks = mutableMapOf<Int, Int>()
-    private var generation = 0
+    @Volatile private var generation = 0
     private var applyStyle: (Long) -> Unit = {}
     private var pendingSeek: Long? = null
     private var lastReady = 0L
@@ -161,8 +161,9 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         val surface = holder.surface
-        if (activeSurface === surface && handle != 0L) {
-            worker.post { if (handle != 0L) NativeBridge.resize(handle, width, height) }
+        if (activeSurface === surface) {
+            val owner = generation
+            worker.post { if (owner == generation && handle != 0L) NativeBridge.resize(handle, width, height) }
             return
         }
         openSurface(surface, width, height)
@@ -186,6 +187,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         lastReady = SystemClock.elapsedRealtime()
         worker.post {
             try {
+                if (owner != generation) return@post
                 val (configDir, cacheDir) = if (name == "MPV") prepareMpvDirs(view.context) else "" to ""
                 val file = MediaRelay(data, stream.url)
                 relay = file
@@ -198,6 +200,11 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         else -> "mediacodec-copy"
                     }
                     TvDiagnostics.record("MPV · $decoder · hwdec=$hwdec")
+                }
+                if (owner != generation) return@post
+                if (!surface.isValid) {
+                    main.post { if (owner == generation) failed(PlaybackFailure.RENDER) }
+                    return@post
                 }
                 handle = NativeBridge.open(name == "MPV", surface, width, height, file.url, position, play,
                     decoder == "软件优先", zeroCopy, buffer, configDir, cacheDir, codecs, shaders, options)
