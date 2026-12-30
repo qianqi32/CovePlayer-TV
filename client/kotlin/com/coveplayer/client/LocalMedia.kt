@@ -216,7 +216,8 @@ internal class LocalMedia(private val activity: Activity) {
         else -> webDav(entry).openSubtitleBytes(entry.uri)
     }
 
-    fun children(folder: Entry, scraping: Boolean = false): List<Entry> {
+    fun children(folder: Entry, incomplete: (() -> Unit)? = null): List<Entry> {
+        val scraping = incomplete != null
         fun accept(name: String) = isVideoFile(name) || scraping && name.substringAfterLast('.').lowercase() in
             listOf("nfo", "jpg", "jpeg", "png", "webp")
         if (folder.uri.scheme == "file") {
@@ -226,14 +227,19 @@ internal class LocalMedia(private val activity: Activity) {
                 val entries = bluRayEntries(BluRayMedia.titles(bdmv), BluRayMedia.clips(bdmv))
                 if (entries.isNotEmpty()) {
                     if (!scraping) return entries
-                    return entries + directory.listFiles().orEmpty().filter {
+                    val assets = directory.listFiles() ?: throw ServerError("目录不可读")
+                    return entries + assets.filter {
                         it.isFile && it.canonicalFile.parentFile == directory.canonicalFile && accept(it.name) && !isVideoFile(it.name)
                     }.map { Entry(Uri.fromFile(it), it.name) }
                 }
             }
             val files = directory.listFiles() ?: if (scraping) throw ServerError("目录不可读") else return emptyList()
             return files.mapNotNull { file ->
-                if (file.name.startsWith('.') || !file.canRead()) return@mapNotNull null
+                if (file.name.startsWith('.')) return@mapNotNull null
+                if (!file.canRead()) {
+                    if (file.isDirectory || accept(file.name)) incomplete?.invoke()
+                    return@mapNotNull null
+                }
                 val isFolder = file.isDirectory
                 if (scraping && file.canonicalFile.parentFile != directory.canonicalFile) return@mapNotNull null
                 if (!isFolder && !accept(file.name)) return@mapNotNull null
@@ -252,6 +258,8 @@ internal class LocalMedia(private val activity: Activity) {
         val result = mutableListOf<Entry>()
         val cursor = resolver.query(uri, columns, null, null, null) ?: throw ServerError("无法打开目录，请重新授权")
         cursor.use {
+            if (scraping && (it.extras.getBoolean(DocumentsContract.EXTRA_LOADING) ||
+                    it.extras.containsKey(DocumentsContract.EXTRA_ERROR))) throw ServerError("目录尚未完整加载")
             while (it.moveToNext()) {
                 val mime = it.getString(2).orEmpty()
                 val directory = mime == DocumentsContract.Document.MIME_TYPE_DIR

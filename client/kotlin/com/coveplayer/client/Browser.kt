@@ -2041,11 +2041,11 @@ class Browser(
         ), back = ::scrapedLibraries)
     }
 
-    private fun scanLibrary(root: LocalMedia.Entry) {
+    private fun scanLibrary(root: LocalMedia.Entry, retryIds: Set<String>? = null) {
         if (activeScan != null) return information("媒体库", "请等待当前扫描结束")
         if (root.uri == Uri.fromFile(received)) received.mkdirs()
         val scan = LibraryScan(scraped, local, MetadataRepository(activity, library?.server?.account),
-            activity.cacheDir.resolve("scraped-art"), root)
+            activity.cacheDir.resolve("scraped-art"), root, retryIds)
         activeScan = scan
         var progressDialog: Dialog? = null
         fun showProgress() {
@@ -2083,8 +2083,13 @@ class Browser(
             if (files.isEmpty()) return@submit panel(root.name, listOf("重新扫描" to { scanLibrary(root) }), "暂无媒体", back = back)
             if (manage) {
                 val ordered = files.sortedBy { !it.data.has("issue") || it.data.optBoolean("ignored") }
+                val retryIds = ordered.filter { it.data.has("issue") && !it.data.optBoolean("ignored") &&
+                    !it.data.optBoolean("manual") }.mapTo(mutableSetOf()) { it.file.key }
                 fun page(start: Int) {
                     val actions = mutableListOf<Pair<String, () -> Unit>>()
+                    if (start == 0 && retryIds.isNotEmpty()) {
+                        actions.add("批量重试未匹配文件 · ${retryIds.size} 个" to { scanLibrary(root, retryIds) })
+                    }
                     for (row in ordered.drop(start).take(30)) {
                         val state = if (row.data.optBoolean("ignored")) "已忽略" else row.data.optString("issue", row.label)
                         actions.add("$state · ${row.file.name}" to { correctFile(root, row) { page(start) } })
@@ -2176,6 +2181,7 @@ class Browser(
         }
         val ignored = row.data.optBoolean("ignored")
         panel(row.file.name, listOf(
+            "播放原文件" to { playLocal(row.file, folder = row.folder, restore = back) },
             "搜索 TMDB 电影" to { search(false) }, "搜索 TMDB 剧集" to { search(true) },
             "修改季集号" to { prompt("输入季集号，如 S02E03", false) { value ->
                 val parsed = scrapeTitle("$value.mkv")
@@ -2183,7 +2189,11 @@ class Browser(
                 else save(JSONObject().put("season", parsed.season).put("episode", parsed.episode).put("episodeName", ""))
             } },
             (if (ignored) "恢复显示" else "忽略文件") to { save(JSONObject().put("ignored", !ignored)) }
-        ), back = back)
+        ) + if (row.data.optBoolean("manual")) listOf("解除匹配锁定" to {
+            confirmDanger("解除匹配锁定", "下次识别时允许替换「${row.file.name}」的手动匹配结果。", "解除") {
+                save(JSONObject().put("manual", false))
+            }
+        }) else emptyList(), back = back)
     }
 
     private fun inbox() {

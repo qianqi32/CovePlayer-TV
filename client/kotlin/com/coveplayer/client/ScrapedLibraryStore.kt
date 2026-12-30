@@ -96,13 +96,15 @@ internal class ScrapedLibraryStore(context: Context) : SQLiteOpenHelper(context.
         val data = JSONObject(row.data.toString())
         for (key in changes.keys()) data.put(key, changes.get(key))
         if (changes.has("tmdb")) data.remove("issue")
-        data.put("manual", true)
+        if (changes.has("manual") && !changes.getBoolean("manual")) data.put("issue", "待重新识别")
+        if (changes.has("tmdb") || changes.has("episode")) data.put("manual", true)
         writableDatabase.execSQL("UPDATE files SET payload=? WHERE root=? AND id=?", arrayOf(data.toString(), row.root, row.file.key))
     }
 }
 
 internal class LibraryScan(private val store: ScrapedLibraryStore, private val local: LocalMedia,
-                           private val metadata: MetadataRepository, private val artwork: File, val root: Entry) {
+                           private val metadata: MetadataRepository, private val artwork: File, val root: Entry,
+                           private val retryIds: Set<String>? = null) {
     @Volatile var paused = false
     @Volatile var cancelled = false
     @Volatile var progress = "正在打开目录…"
@@ -123,15 +125,16 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
             while (it.moveToNext()) previous[it.getString(0)] = it.getString(1)
         }
         visit(root, 0, null, root.name, emptyMap())
-        if (!cancelled && traversalErrors == 0) {
+        if (!cancelled && traversalErrors == 0 && retryIds == null) {
             db.beginTransaction()
             try {
                 for (id in previous.keys) db.delete("files", "root=? AND id=?", arrayOf(root.key, id))
                 db.setTransactionSuccessful()
             } finally { db.endTransaction() }
         }
-        val status = if (cancelled) "已取消" else "已扫描"
-        val summary = "$status $count 个文件 · 复用 $skipped · 异常 $errors"
+        val status = if (cancelled) "已取消" else if (retryIds != null) "已重试" else "已扫描"
+        val summary = "$status $count 个文件 · 复用 $skipped · 异常 $errors" +
+            if (traversalErrors > 0) " · 遍历不完整，已保留旧索引" else ""
         db.execSQL("UPDATE roots SET status=? WHERE id=?", arrayOf(summary, root.key))
         return summary
     }
@@ -145,7 +148,7 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
         if (stop() || !visited.add(folder.key)) return
         if (depth > 48) { traversalErrors++; return }
         progress = "已扫描 $count · ${folder.name}"
-        val entries = try { local.children(folder, scraping = true) } catch (_: Exception) { traversalErrors++; return }
+        val entries = try { local.children(folder) { traversalErrors++ } } catch (_: Exception) { traversalErrors++; return }
         val assets = entries.filterNot { it.folder }.associateBy { it.name.lowercase() }
         val sharedArt = if ("tvshow.nfo" in assets || entries.any { it.folder && it.name.equals("BDMV", true) })
             assets.filterKeys { it.substringBeforeLast('.') in listOf("poster", "fanart", "logo", "folder", "movie") } else inheritedArt
@@ -162,9 +165,11 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
                 continue
             }
             if (disc != null && file !== disc || disc == null && !isVideoFile(file.name)) continue
+            if (retryIds != null && file.key !in retryIds) continue
             count++
             progress = "已扫描 $count · 复用 $skipped · 异常 $errors\n${file.name}"
-            val parsed = scrapeTitle(if (disc == null) file.name else "$folderName.iso")
+            val parsed = if (disc != null) scrapeTitle("$folderName.iso") else
+                scrapeEpisode(file.name, folderName, parent.takeIf { depth > 0 }, show?.optString("title").orEmpty())
             val stem = file.name.substringBeforeLast('.').lowercase()
             val nfo = assets["$stem.nfo"] ?: (assets["movie.nfo"] ?: inheritedArt["movie.nfo"])?.takeIf { parsed.episode == 0 }
             val data = JSONObject().put("title", parsed.title.ifBlank { show?.optString("title").orEmpty().ifBlank { folderName } })
@@ -174,6 +179,7 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
                 it.moveToFirst()
                 JSONObject(it.getString(0))
             }
+            if (saved?.optBoolean("ignored") == true) { skipped++; continue }
             var signature = ""
             try {
                 val pictures = listOf("poster", "fanart", "logo").map { type ->
@@ -197,6 +203,9 @@ internal class LibraryScan(private val store: ScrapedLibraryStore, private val l
                     if (entry?.uri?.scheme == "file") File(entry.uri.path!!).let { "${it.lastModified()}-${it.length()}" } else entry?.key
                 }
                 signature = "${bytes?.contentHashCode()}-$show-$stamps-${file.name}"
+                if (parsed.episode > 0 && parsed != scrapeTitle(file.name)) {
+                    signature += "-${parsed.title}-${parsed.season}-${parsed.episode}"
+                }
                 if (saved != null) {
                     if (old == signature && !saved.has("issue") &&
                         artworkKeys.none { key ->
