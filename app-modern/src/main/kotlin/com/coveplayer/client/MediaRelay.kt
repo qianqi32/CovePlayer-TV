@@ -49,6 +49,7 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         }, "CoveMediaRelay").start()
     }
 
+    @Volatile private var fileLength = -1L
     @Volatile var upstreamFailure: PlaybackFailure? = null
         private set
 
@@ -87,7 +88,16 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
         val output = socket.getOutputStream()
         var data = upstream.createDataSource()
         try {
-            val total = readSource { data.open(DataSpec.Builder().setUri(uri).build()) }
+            val head = request[0] == "HEAD"
+            val cached = fileLength
+            val probe = cached < 0 || !head && !suffix && (start ?: 0L) == 0L
+            val total = if (probe) {
+                val size = readSource { data.open(DataSpec.Builder().setUri(uri).build()) }
+                // 只有完整响应的长度可以复用于后续跳播，206 可能只返回一段。
+                val rangeHeader = data.responseHeaders.entries.firstOrNull { it.key.equals("Content-Range", true) }
+                if (rangeHeader == null && size >= 0) fileLength = size
+                size
+            } else cached
             val actualStart = when {
                 !partial -> 0L
                 start != null -> start
@@ -100,10 +110,11 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
                 output.write("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */$size\r\nConnection: close\r\n\r\n".toByteArray())
                 return
             }
-            val head = request[0] == "HEAD"
-            val remaining = if (actualStart != 0L && !head) {
-                data.close()
-                data = upstream.createDataSource()
+            val remaining = if (!head && (!probe || actualStart != 0L)) {
+                if (probe) {
+                    data.close()
+                    data = upstream.createDataSource()
+                }
                 readSource { data.open(DataSpec.Builder().setUri(uri).setPosition(actualStart).build()) }
             } else if (total >= 0) total - actualStart else total
             val knownTotal = if (remaining >= 0) actualStart + remaining else total
@@ -129,11 +140,19 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
             }
             output.write(headers.toByteArray())
             if (head) return
-            val buffer = ByteArray(64 * 1024)
+            val buffer = ByteArray(32 * 1024)
             var sent = 0L
             while (!server.isClosed && (length < 0 || sent < length)) {
                 val count = if (length < 0) buffer.size else minOf(buffer.size.toLong(), length - sent).toInt()
-                val bytes = readSource { data.read(buffer, 0, count) }
+                val bytes = readSource {
+                    val read = data.read(buffer, 0, count)
+                    if (read <= 0 && length >= 0) {
+                        val scheme = uri.substringBefore(':')
+                        if (scheme in listOf("http", "https", "smb")) throw java.net.SocketException("远端媒体提前结束")
+                        throw java.io.EOFException("媒体文件提前结束")
+                    }
+                    read
+                }
                 if (bytes <= 0) break
                 output.write(buffer, 0, bytes)
                 sent += bytes

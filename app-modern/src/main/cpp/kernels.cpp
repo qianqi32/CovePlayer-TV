@@ -110,15 +110,22 @@ struct Session {
         while (auto* event = mpv_wait_event(mpv, 0)) {
             if (event->event_id == MPV_EVENT_NONE) break;
             if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) loaded = true;
-            if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->error < 0) terminal = -1;
+            if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->error < 0 && terminal >= 0) {
+                mpvError = event->error;
+                terminal = -1;
+            }
             if (event->event_id == MPV_EVENT_END_FILE) {
                 auto* end = static_cast<mpv_event_end_file*>(event->data);
+                // 优先保留文件自身的错误，避免后续停止事件或命令回执覆盖。
+                if (end->reason == MPV_END_FILE_REASON_REDIRECT) continue;
+                if (terminal < 0 && end->reason != MPV_END_FILE_REASON_ERROR) continue;
                 mpvError = end->error;
                 if (end->reason == MPV_END_FILE_REASON_EOF) terminal = 2;
                 else if (end->error == MPV_ERROR_VO_INIT_FAILED) terminal = -2;
                 // 部分构建在创建 EGL 上下文失败时只返回通用错误，限首次起播阶段重试。
                 else if (!loaded && end->error == MPV_ERROR_GENERIC) terminal = -3;
                 else terminal = -1;
+                if (end->reason == MPV_END_FILE_REASON_ERROR) return terminal;
             }
         }
         if (terminal) return terminal;

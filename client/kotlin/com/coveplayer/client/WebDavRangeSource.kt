@@ -9,7 +9,7 @@ import com.coveplayer.core.HttpsOrigin
 import okhttp3.Call
 import okhttp3.Request
 import okhttp3.Response
-import java.io.EOFException
+import java.net.SocketException
 import java.io.IOException
 
 internal fun HttpsOrigin.httpRangeSource(headers: Map<String, String>, followRedirects: Boolean = true,
@@ -55,7 +55,7 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
                 val size = when (reply.code()) {
                     200 -> {
                         if (position > 0) throw IOException("HTTP 未按请求返回媒体范围")
-                        reply.body()?.contentLength() ?: throw EOFException("HTTP 响应没有媒体内容")
+                        reply.body()?.contentLength() ?: throw SocketException("HTTP 响应没有媒体内容")
                     }
                     206 -> {
                         val match = range.matchEntire(contentRange)
@@ -96,10 +96,14 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
             if (remaining == 0L) return C.RESULT_END_OF_INPUT
             count = if (remaining < 0) length else minOf(length.toLong(), remaining).toInt()
         }
-        val read = reply.body()?.byteStream()?.read(buffer, offset, count) ?: C.RESULT_END_OF_INPUT
+        val read = try {
+            reply.body()?.byteStream()?.read(buffer, offset, count) ?: C.RESULT_END_OF_INPUT
+        } catch (error: java.io.EOFException) {
+            throw SocketException("HTTP 媒体连接提前结束").apply { initCause(error) }
+        }
         synchronized(this) {
             if (reply !== response) throw IOException("HTTP 读取已取消")
-            if (read == C.RESULT_END_OF_INPUT && remaining > 0) throw EOFException("HTTP 媒体内容不完整")
+            if (read == C.RESULT_END_OF_INPUT && remaining > 0) throw SocketException("HTTP 媒体内容不完整")
             if (read > 0) {
                 if (remaining > 0) remaining -= read
                 bytesTransferred(read)

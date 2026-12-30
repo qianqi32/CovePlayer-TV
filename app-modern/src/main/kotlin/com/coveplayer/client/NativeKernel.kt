@@ -267,7 +267,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                         return@update failed(relay?.upstreamFailure ?: PlaybackFailure.INIT)
                     }
                     -2L -> {
-                        TvDiagnostics.record("MPV · 存在视频轨但未建立视频输出")
+                        TvDiagnostics.record("MPV · 存在视频轨但未建立视频输出 code=${result[1]}")
                         return@update failed(PlaybackFailure.RENDER)
                     }
                     -1L -> {
@@ -302,6 +302,11 @@ private class NativeKernel(context: Context, name: String, private val stream: S
                             videoHeight = tags.firstOrNull { it.endsWith('P') }?.dropLast(1)?.toIntOrNull() ?: 0
                             available.putAll(tracks)
                             tracksReady()
+                            if (secondaryIndex >= 0) {
+                                val track = tracks(C.TRACK_TYPE_TEXT).getOrNull(secondaryIndex)
+                                if (track != null && !track.selected) updateSubtitle(secondaryIndex, "")
+                                else secondary(-1)
+                            }
                         }
                         pendingSeek?.let { seekTo(it) }
                     }
@@ -387,10 +392,12 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun tracks(type: Int) = available[type].orEmpty()
 
+    private var secondaryIndex = -1
     private var secondaryOutput: ((String) -> Unit)? = null
     override fun secondary(index: Int, show: ((String) -> Unit)?) {
         if (name != "MPV") return
         secondaryOutput?.invoke("")
+        secondaryIndex = index
         secondaryOutput = show
         updateSubtitle(index, "")
     }
@@ -515,7 +522,6 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     private fun stopSurface(sync: Boolean = false) {
         generation++
         secondaryOutput?.invoke("")
-        secondaryOutput = null
         activeSurface = null
         runtimeDetails = ""
         pollCount = 0
@@ -556,6 +562,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
         if (android.os.Build.VERSION.SDK_INT >= 23) audioDeviceCallback?.let { audio.unregisterAudioDeviceCallback(it) }
         audio.abandonAudioFocus(focus)
         stopSurface()
+        secondaryOutput = null
         worker.post { main.post { done() } }
         thread.quitSafely()
     }
