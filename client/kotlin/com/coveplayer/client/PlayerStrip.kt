@@ -25,6 +25,7 @@ internal class PlayerStrip(context: Context, server: Server?, current: String,
                           next: (() -> Unit)?, ranges: (() -> Unit)?, up: () -> Unit,
                           play: (String) -> Unit) : Dialog(context) {
     private val artwork = server?.let { PlayerArtwork(it) }
+    private val visibleImages = mutableSetOf<ImageView>()
     private fun dp(n: Int) = TvDesign.virtualDp(context, n)
     private fun label(value: String, size: Int) = TextView(context).apply {
         text = value
@@ -64,15 +65,14 @@ internal class PlayerStrip(context: Context, server: Server?, current: String,
         val selected = items.indexOfFirst { it.id == current }.coerceAtLeast(0)
         val images = mutableMapOf<View, Pair<ImageView, String>>()
         fun loadVisible() {
+            if (!isShowing || artwork == null) return
             val start = scroll.scrollX - dp(220)
             val end = scroll.scrollX + scroll.width + dp(220)
-            val iterator = images.iterator()
-            while (iterator.hasNext()) {
-                val (card, pair) = iterator.next()
+            for ((card, pair) in images) {
+                val (image, url) = pair
                 if (card.right >= start && card.left <= end) {
-                    artwork?.load(pair.first, pair.second, dp(192))
-                    iterator.remove()
-                }
+                    if (visibleImages.add(image)) artwork.load(image, url, dp(192))
+                } else if (visibleImages.remove(image)) artwork.clear(image)
             }
         }
         scroll.viewTreeObserver.addOnScrollChangedListener { loadVisible() }
@@ -151,6 +151,8 @@ internal class PlayerStrip(context: Context, server: Server?, current: String,
     }
 
     override fun onStop() {
+        visibleImages.forEach { artwork?.clear(it) }
+        visibleImages.clear()
         artwork?.close()
         super.onStop()
     }

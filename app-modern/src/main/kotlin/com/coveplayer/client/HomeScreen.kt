@@ -39,6 +39,7 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -661,9 +662,10 @@ private fun Feature(library: Library, browser: Browser, videos: List<Video>, sta
         index = (index + step + videos.size) % videos.size
         playButton.requestFocus()
     }
-    LaunchedEffect(active, index) {
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    LaunchedEffect(active, index, windowFocused, videos.size) {
         state.featureId = video.id
-        if (active == Section.Navigation.name && videos.size > 1) {
+        if (windowFocused && active == Section.Navigation.name && videos.size > 1) {
             delay(8000)
             index = (index + 1) % videos.size
         }

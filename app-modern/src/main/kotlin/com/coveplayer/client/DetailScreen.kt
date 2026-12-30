@@ -181,11 +181,11 @@ internal fun DetailScreen(library: Library, item: Video, browser: Browser, loade
                 val hasLandscapeBackdrop = item.background != null
                 val backdropUrl = item.background ?: item.poster
                 val backdropRequest = remember(backdropUrl, hasLandscapeBackdrop, reduced) {
-                    if (backdropUrl.isNotBlank() && !reduced) {
+                    if (backdropUrl.isNotBlank()) {
                         ImageRequest.Builder(context)
                             .data(backdropUrl)
-                            .size(1280, 720)
-                            .allowHardware(false)
+                            .size(if (reduced) 854 else 1280, if (reduced) 480 else 720)
+                            .allowHardware(reduced)
                             .build()
                     } else backdropUrl
                 }

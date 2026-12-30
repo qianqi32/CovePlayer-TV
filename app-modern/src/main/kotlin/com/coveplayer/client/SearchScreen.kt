@@ -22,6 +22,9 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToUpIgnoreConsumed
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -74,6 +77,20 @@ internal fun SearchScreen(library: Library, browser: Browser, loader: ImageLoade
             fromPhone = found
         }
         onDispose { browser.phoneSearch = null }
+    }
+    if (inputFocused && androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused) {
+        DisposableEffect(browser) {
+            browser.phoneSearchInput = { value ->
+                val start = input.selection.min
+                val end = input.selection.max
+                if (input.text.length - (end - start) + value.length > 4096) "输入内容过长" else {
+                    input = androidx.compose.ui.text.input.TextFieldValue(
+                        input.text.replaceRange(start, end, value), androidx.compose.ui.text.TextRange(start + value.length))
+                    "已输入"
+                }
+            }
+            onDispose { browser.phoneSearchInput = null }
+        }
     }
     LaunchedEffect(submitted, request, library) {
         fromPhone?.let {
@@ -150,8 +167,19 @@ internal fun SearchScreen(library: Library, browser: Browser, loader: ImageLoade
                     modifier = Modifier
                         .fillMaxWidth()
                         .focusRequester(inputFocus)
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Final)
+                                    if (event.changes.any { it.changedToUpIgnoreConsumed() }) keyboard?.show()
+                                }
+                            }
+                        }
                         .onPreviewKeyEvent {
-                            if (it.type == KeyEventType.KeyDown && it.key == Key.DirectionRight &&
+                            if (it.key == Key.DirectionCenter || it.key == Key.Enter) {
+                                if (it.type == KeyEventType.KeyDown) keyboard?.show()
+                                true
+                            } else if (it.type == KeyEventType.KeyDown && it.key == Key.DirectionRight &&
                                 input.selection.collapsed && input.selection.end == term.length && input.composition == null) {
                                 keyboard?.hide()
                                 searchFocus.requestFocus()
@@ -166,7 +194,7 @@ internal fun SearchScreen(library: Library, browser: Browser, loader: ImageLoade
                     singleLine = true,
                     textStyle = TextStyle(color = TvColors.Text, fontSize = 14.sp, fontWeight = FontWeight.Medium),
                     cursorBrush = SolidColor(TvColors.FocusSurface),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, showKeyboardOnFocus = false),
                     keyboardActions = KeyboardActions(onSearch = { submitSearch(term) })
                 )
             }

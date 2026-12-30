@@ -853,6 +853,7 @@ class Browser(
 
     fun chooseAccount() = chooseResource()
 
+    internal var phoneSearchInput: ((String) -> String)? = null
     internal var phoneSearch: ((String, List<Video>) -> Unit)? = null
 
     fun phoneSetup() {
@@ -1083,8 +1084,18 @@ class Browser(
                     }
                 }
                 "text" -> {
-                    val input = remoteInput ?: return@phoneMain PhoneReply("电视当前没有输入框")
-                    input.append(value.take((4096 - input.length()).coerceAtLeast(0))); input.setSelection(input.text.length); input.requestFocus()
+                    if (value.isEmpty()) return@phoneMain PhoneReply("请输入文字")
+                    val input = remoteInput
+                    if (input == null) {
+                        val insert = phoneSearchInput?.takeIf { activity.hasWindowFocus() && menu?.isShowing != true }
+                        return@phoneMain PhoneReply(insert?.invoke(value) ?: "请先在电视上聚焦输入框")
+                    }
+                    if (!input.isFocused || !input.hasWindowFocus() || !input.isEnabled || !input.isShown)
+                        return@phoneMain PhoneReply("请先在电视上聚焦输入框")
+                    val start = minOf(input.selectionStart, input.selectionEnd).coerceAtLeast(0)
+                    val end = maxOf(input.selectionStart, input.selectionEnd).coerceAtLeast(start)
+                    if (input.length() - (end - start) + value.length > 4096) return@phoneMain PhoneReply("输入内容过长")
+                    input.text.replace(start, end, value)
                 }
                 "deleteFont", "renameFont" -> {
                     val file = phoneFontFile(value)?.takeIf { it.isFile } ?: return@phoneMain PhoneReply("字体不存在")
