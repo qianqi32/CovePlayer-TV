@@ -36,6 +36,7 @@ android {
     buildFeatures { compose = true }
     sourceSets.debug.manifest.srcFile 'src/cast/AndroidManifest.xml'
     sourceSets.release.manifest.srcFile 'src/cast/AndroidManifest.xml'
+    sourceSets.test.kotlin.srcDir '../client/test'
     sourceSets.main {
         manifest.srcFile '../client/AndroidManifest.xml'
         res.srcDir '../client/res'
@@ -64,6 +65,7 @@ apply from: 'mihomo.gradle'
 apply from: rootProject.file('gradle/services.gradle')
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation project(':core')
     implementation 'com.google.android.gms:play-services-cast-framework:22.3.1'
     implementation 'androidx.appcompat:appcompat:1.6.1'

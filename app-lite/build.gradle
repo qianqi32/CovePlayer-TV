@@ -18,6 +18,7 @@ android {
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'smb.pro'
         }
     }
+    sourceSets.test.kotlin.srcDir '../client/test'
     sourceSets.main {
         manifest.srcFile '../client/AndroidManifest.xml'
         res.srcDir '../client/res'
@@ -38,6 +39,7 @@ tasks.named('preBuild').configure { dependsOn relay }
 apply from: rootProject.file('gradle/services.gradle')
 
 dependencies {
+    testImplementation 'junit:junit:4.13.2'
     implementation project(':core')
     implementation 'eu.agno3.jcifs:jcifs-ng:2.1.10'
     implementation 'org.slf4j:slf4j-nop:1.7.36'
