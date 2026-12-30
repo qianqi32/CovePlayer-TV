@@ -45,9 +45,9 @@ internal val kernels = listOf(EXO)
 
 internal fun createKernel(context: Context, name: String, stream: com.coveplayer.core.Stream,
                           data: DataSource.Factory, prefs: android.content.SharedPreferences,
-                          decoderPrefs: android.content.SharedPreferences): PlaybackKernel {
+                          decoderPrefs: android.content.SharedPreferences, forceSoftware: Boolean): PlaybackKernel {
     require(name == EXO)
-    return ExoKernel(context, stream, data, prefs, decoderPrefs)
+    return ExoKernel(context, stream, data, prefs, decoderPrefs, forceSoftware = forceSoftware)
 }
 
 internal fun Context.reducedMemory() = true

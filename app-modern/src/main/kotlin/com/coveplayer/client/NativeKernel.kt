@@ -22,7 +22,7 @@ import java.io.IOException
 internal val kernels = listOf(EXO, "MPV", "MDK")
 
 internal fun createKernel(context: Context, name: String, stream: Stream, data: DataSource.Factory,
-                          prefs: SharedPreferences, decoderPrefs: SharedPreferences): PlaybackKernel {
+                          prefs: SharedPreferences, decoderPrefs: SharedPreferences, forceSoftware: Boolean): PlaybackKernel {
     if (name == EXO) return ExoKernel(context, stream, data, prefs, decoderPrefs)
     val buffer = if (name == "MPV") decoderPrefs.getInt("mpvCacheMiB", 32)
         else decoderPrefs.getInt("mdkBufferSeconds", 4) * 1000
@@ -31,7 +31,7 @@ internal fun createKernel(context: Context, name: String, stream: Stream, data: 
     val mixedEmulator = android.os.Build.VERSION.SDK_INT == 32 &&
         android.os.Build.SUPPORTED_64_BIT_ABIS.firstOrNull() == "x86_64" &&
         "arm64-v8a" in android.os.Build.SUPPORTED_64_BIT_ABIS
-    val decoder = decoderPrefs.nativeDecoder(name)
+    val decoder = if (forceSoftware) "软件优先" else decoderPrefs.nativeDecoder(name)
     val software = decoder == "软件优先"
     if (name == "MDK" && mixedEmulator && !software) {
         android.widget.Toast.makeText(context, "此模拟器的 MDK 硬解渲染不兼容，本次使用软件解码", android.widget.Toast.LENGTH_LONG).show()

@@ -41,6 +41,13 @@ internal class PlayerSettings(
                             editor.putString("${name.lowercase()}Decoder", prefs.nativeDecoder(name))
                         }
                     }
+                    val kernel = when (key) {
+                        "videoDecoder" -> EXO
+                        "mpvDecoder" -> "MPV"
+                        "mdkDecoder" -> "MDK"
+                        else -> null
+                    }
+                    if (kernel != null) DecoderStartup.reset(editor, kernel, value)
                     editor.putString(key, value).apply()
                     refresh()
                 }

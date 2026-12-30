@@ -208,10 +208,13 @@ internal class KernelSession(
     private val chosenLabel = mutableMapOf<Int, String>()
     private var hidden = false
     private var released = false
+    private val startup by lazy { DecoderStartup(decoderPrefs) }
     private var softwareRetry = false
     private var recoveryCause: PlaybackFailure? = null
     fun monitorFrames() {
         if (switching || released || !::active.isInitialized) return
+        if (active.outputReady && active.isPlaying) startup.sample(currentPosition, speed)
+        else startup.resetProgress()
         val exo = active as? ExoKernel ?: return
         exo.frameFailure(refreshRate.pending || refreshRate.holding)?.let { exo.failed(it) }
     }
@@ -274,6 +277,7 @@ internal class KernelSession(
     }
 
     fun seekTo(position: Long) {
+        startup.resetProgress()
         lastPosition = position
         if (!switching) active.seekTo(position)
         seeked()
@@ -364,15 +368,18 @@ internal class KernelSession(
         TvDiagnostics.record("启动内核 $name")
         attempted.add(name)
         val context = surface.context
+        val guarded = !(name == EXO && softwareRetry) && startup.begin(context, name)
+        if (guarded) notice("$name 连续两次起播未正常结束，本次优先软件解码")
         val next = if (name == EXO) ExoKernel(context, stream, data, prefs, decoderPrefs, bluRay,
-            settings.getInt("exoBufferSeconds", 0), softwareRetry)
-            else createKernel(context, name, stream, data, prefs, decoderPrefs)
+            settings.getInt("exoBufferSeconds", 0), softwareRetry || guarded)
+            else createKernel(context, name, stream, data, prefs, decoderPrefs, guarded)
         active = next
         refreshRate.bind(next.videoSurfaceView)
         var failurePending = false
         var confirmed = false
         next.changed = changed@{
             if (released || switching || active !== next || failurePending) return@changed
+            if (!next.isPlaying) startup.resetProgress()
             if (!refreshRate.holding && next.playbackState != Player.STATE_IDLE) requestedPlay = next.playWhenReady
             refreshRate.update(next.frameRate, next.videoHeight)
             if (next.playbackState == Player.STATE_READY && next.outputReady) {
@@ -394,6 +401,7 @@ internal class KernelSession(
         next.failed = failure@{ failure ->
             if (released || switching || active !== next || failurePending) return@failure
             failurePending = true
+            startup.finish()
             surface.post {
                 if (released || switching || active !== next) return@post
                 TvDiagnostics.record("$name · $failure · 状态=${next.playbackState} 位置=$currentPosition")
@@ -401,7 +409,7 @@ internal class KernelSession(
                 val reason = if (failure == PlaybackFailure.UNKNOWN) recoveryCause ?: failure else failure
                 // 基础层需要重新协商原始文件地址，优先交回浏览页，避免各内核重复打开同一条 DV 流。
                 if (stream.canRetryDolbyVisionBaseLayer && reason.canRetryBaseLayer) return@post failed(reason)
-                val software = next is ExoKernel && !softwareRetry && reason in setOf(PlaybackFailure.VIDEO,
+                val software = next is ExoKernel && !softwareRetry && !guarded && reason in setOf(PlaybackFailure.VIDEO,
                     PlaybackFailure.INIT, PlaybackFailure.FIRST_FRAME, PlaybackFailure.STALL, PlaybackFailure.RENDER)
                 val transient = !networkRetried && reason in setOf(PlaybackFailure.TIMEOUT, PlaybackFailure.NETWORK)
                 val canRetry = recoveryAttempts < recoveryBudget
@@ -501,6 +509,7 @@ internal class KernelSession(
 
     private fun detach(done: () -> Unit) {
         switching = true
+        startup.finish()
         refreshRate.bind(null)
         active.changed = {}
         active.tracksReady = {}
