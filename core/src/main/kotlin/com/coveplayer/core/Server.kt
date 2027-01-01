@@ -12,7 +12,8 @@ fun interface Transport {
 }
 
 class ServerError(message: String, val status: Int? = null, val html: Boolean = false) : Exception(message) {
-    val routeFailure get() = html || status in listOf(301, 302, 307, 308, 404, 405, 501)
+    val blocksRetry get() = status == 401 || status == 403 || status == 429
+    val routeFailure get() = !blocksRetry && (html || status in listOf(301, 302, 307, 308, 404, 405, 501))
 }
 
 class Account(val address: String, val deviceId: String, val userId: String, val name: String,
@@ -145,11 +146,12 @@ class Server(address: String, private val deviceId: String, private val transpor
         transport.request(base + path, headers, body, delete)
 
     // 只对登录、媒体查询和播放协商探测路径，避免重发收藏、上报等写请求。
-    private fun <T> withEmbyRoute(action: (String) -> T): T {
+    private fun <T> withEmbyRoute(retryBadRequest: Boolean = false, action: (String) -> T): T {
         try {
             return action(base)
         } catch (error: ServerError) {
-            if (!error.routeFailure || base.endsWith("/emby", true) ||
+            val retry = error.routeFailure || (retryBadRequest && error.status == 400)
+            if (!retry || base.endsWith("/emby", true) ||
                 (::account.isInitialized && account.jellyfin)) throw error
         }
         val candidate = "$base/emby"
@@ -175,9 +177,9 @@ class Server(address: String, private val deviceId: String, private val transpor
             }
         }
         val result = try {
-            withEmbyRoute(::authenticate)
+            withEmbyRoute(action = ::authenticate)
         } catch (error: ServerError) {
-            if (error.status == 401) throw ServerError("用户名或密码错误，请检查后重试", status = 401)
+            if (error.status == 401) throw ServerError("用户名或密码错误（HTTP 401），请检查后重试", status = 401)
             if (jellyfinHint && base.endsWith("/emby", true) && error.routeFailure) {
                 val stripped = base.dropLast(5).trimEnd('/')
                 try {
@@ -185,7 +187,7 @@ class Server(address: String, private val deviceId: String, private val transpor
                     base = stripped
                     response
                 } catch (retryError: ServerError) {
-                    if (retryError.status == 401) throw ServerError("用户名或密码错误，请检查后重试", status = 401)
+                    if (retryError.status == 401) throw ServerError("用户名或密码错误（HTTP 401），请检查后重试", status = 401)
                     throw retryError
                 }
             } else throw error
@@ -668,31 +670,56 @@ class Server(address: String, private val deviceId: String, private val transpor
         return Page(videos, videos.isNotEmpty() && query.offset + videos.size < total, maxOf(total, query.offset + videos.size))
     }
 
+    fun publicInfo(): JSONObject = withEmbyRoute { address ->
+        transport.request("$address/System/Info/Public", emptyMap(), null, false)
+    }
+
     fun details(id: String): Video {
-        val fields = "Fields=OriginalTitle,MediaSources,MediaStreams,Overview,Genres,People,Chapters,ProviderIds,PremiereDate,ImageTags,BackdropImageTags,OfficialRating,RecursiveItemCount"
-        val item = withEmbyRoute { address ->
-            // Emya 的列表接口不按 Ids 过滤，直接读取用户的单条详情。
-            if (!address.endsWith("/emby", true) || account.jellyfin) {
-                val url = "$address/Items?UserId=$userId&Ids=${id.encoded()}&EnableUserData=true&Limit=1&$fields"
-                try {
-                    val page = if (!account.jellyfin) transport.request(url, headers, null, false) else try {
-                        transport.request("$url,Trickplay", headers, null, false)
-                    } catch (error: ServerError) {
-                        // 旧版 Jellyfin 可能拒绝未知的详情字段。
-                        if (error.status != 400) throw error
-                        transport.request(url, headers, null, false)
-                    }
-                    val first = page.optJSONArray("Items")?.optJSONObject(0)
-                    if (first != null && first.text("Id") == id) return@withEmbyRoute first
+        val fields = "Fields=Overview,OriginalTitle,Genres,Taglines,People,Studios,ProductionLocations," +
+            "PrimaryImageAspectRatio,ProductionYear,CommunityRating,RecursiveItemCount,CriticRating,OfficialRating," +
+            "UserData,ImageTags,BackdropImageTags,ParentBackdropItemId,ParentBackdropImageTags,SeriesPrimaryImageTag," +
+            "MediaSources,RunTimeTicks,SeriesId,SeasonId,SeriesName,IndexNumber,ParentIndexNumber,Path,ProviderIds,ExternalUrls,DateCreated"
+        val key = id.encoded()
+        fun get(url: String) = transport.request(url, headers, null, false)
+        fun detail(address: String): JSONObject {
+            val batch = "$address/Items?UserId=$userId&Ids=$key&EnableUserData=true&Limit=1&$fields"
+            if (account.jellyfin) {
+                val page = try {
+                    get("$batch,MediaStreams,Chapters,PremiereDate,Trickplay")
                 } catch (error: ServerError) {
-                    if (!error.routeFailure || account.jellyfin) throw error
+                    if (error.status != 400) throw error
+                    try {
+                        get(batch)
+                    } catch (retry: ServerError) {
+                        if (retry.status != 400) throw retry
+                        return get("$address/Items/$key?UserId=$userId&EnableUserData=true")
+                    }
                 }
-                if (account.jellyfin) throw ServerError("媒体已不可用，请刷新列表")
+                return page.optJSONArray("Items")?.optJSONObject(0)
+                    ?: throw ServerError("媒体已不可用，请刷新列表")
             }
-            val url = "$address/Users/$userId/Items/${id.encoded()}?$fields&EnableUserData=true"
-            transport.request(url, headers, null, false)
+            // 部分兼容服不支持批量查询，或忽略 Ids 返回其他影片。
+            if (!address.endsWith("/emby", true)) {
+                try {
+                    val first = get(batch).optJSONArray("Items")?.optJSONObject(0)
+                    if (first != null && first.text("Id") == id) return first
+                } catch (error: ServerError) {
+                    if (error.blocksRetry) throw error
+                }
+            }
+            val single = "$address/Users/$userId/Items/$key"
+            return try {
+                get("$single?$fields&EnableUserData=true")
+            } catch (error: ServerError) {
+                if (error.status != 400) throw error
+                get("$single?EnableUserData=true")
+            }
         }
-        if (item.text("Id") != id) throw ServerError("服务器返回的媒体详情与所选影片不符")
+        val item = withEmbyRoute(retryBadRequest = true) { address ->
+            val result = detail(address)
+            if (result.text("Id") != id) throw ServerError("服务器返回的媒体详情与所选影片不符")
+            result
+        }
         return video(item)
     }
 
@@ -869,7 +896,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             subtitle?.let { append("&SubtitleStreamIndex=$it") }
         }
         body.put("MediaSourceId", sourceId).put("AudioStreamIndex", audio).put("SubtitleStreamIndex", subtitle)
-        val result = withEmbyRoute { address ->
+        val result = withEmbyRoute(retryBadRequest = true) { address ->
             fun negotiate(payload: JSONObject): JSONObject? = try {
                 transport.request(address + path, headers, payload, false)
             } catch (error: ServerError) {

@@ -105,9 +105,9 @@ class Browser(
     internal fun probe(address: String) {
         readMedia("正在测试连接…", {
             val base = com.coveplayer.core.HttpsOrigin.normalizeServerAddress(address, allowLanHttp = lanHttpEnabled)
-            com.coveplayer.core.HttpsOrigin(base) { lanHttpEnabled }
+            val server = Server(base, "", transport) { lanHttpEnabled }
             val start = android.os.SystemClock.elapsedRealtime()
-            val info = transport.request("$base/System/Info/Public", emptyMap(), null, false)
+            val info = atStage("测试连接") { server.publicInfo() }
             val elapsed = android.os.SystemClock.elapsedRealtime() - start
             val product = info.optString("ProductName")
             val type = when {
