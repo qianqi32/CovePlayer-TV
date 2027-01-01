@@ -34,7 +34,7 @@ internal class PlayerControls(
 
 internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, player: KernelSession,
                             video: Video, stream: Stream, server: Server?,
-                            danmaku: DanmakuView, hasQueue: Boolean, openPanel: (String) -> Unit, finishEnded: () -> Unit): PlayerControls {
+                            danmaku: DanmakuView, hasQueue: Boolean, openPanel: (String) -> Unit, finishEnded: (Boolean) -> Unit): PlayerControls {
     val handler = Handler(dialog.context.mainLooper)
     val settings = player.settings
     val simple = settings.getBoolean("simpleHud", false)
@@ -295,7 +295,8 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     root.addView(thumbnailCard, FrameLayout.LayoutParams(-2, -2))
 
     var skipEnd = 0L
-    var undoAt: Long? = null
+    class SkipUndo(val position: Long, val resume: Boolean, val toEnd: Boolean)
+    var undo: SkipUndo? = null
     val privacyBadge = TextView(dialog.context).apply {
         text = "无痕"
         font(14)
@@ -320,27 +321,37 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     })
 
     val expireUndo = Runnable {
-        undoAt = null
+        val pending = undo ?: return@Runnable
+        undo = null
         skip.visibility = View.GONE
-        finishEnded()
+        if (pending.toEnd || player.playbackState == Player.STATE_ENDED) finishEnded(pending.toEnd)
+    }
+    player.cancelSkip = {
+        val pending = undo
+        if (pending != null) {
+            handler.removeCallbacks(expireUndo)
+            undo = null
+            skip.visibility = View.GONE
+        }
+        pending != null && pending.toEnd && pending.resume
     }
     fun performSkip(label: String, end: Long) {
-        undoAt = player.currentPosition
-        handler.removeCallbacks(expireUndo)
+        if (undo?.toEnd == true || !dialog.isShowing || !player.active.outputReady) return
+        val pending = SkipUndo(player.currentPosition, player.playWhenReady, label == "片尾" && end == player.duration)
+        // 到达文件末尾后部分内核停止接收定位。先保留当前帧，撤销期满再提交完播。
+        if (pending.toEnd) player.pause() else player.seekTo(end)
+        undo = pending
         handler.postDelayed(expireUndo, 7000)
         skip.text = "已跳过$label · 按确定撤销"
         skip.visibility = View.VISIBLE
-        player.seekTo(end)
     }
     skip.setOnClickListener {
-        val at = undoAt
-        if (at == null) performSkip(if (skip.text.contains("片尾")) "片尾" else "片头", skipEnd)
+        val pending = undo
+        if (pending == null) performSkip(if (skip.text.contains("片尾")) "片尾" else "片头", skipEnd)
         else {
-            handler.removeCallbacks(expireUndo)
-            undoAt = null
-            skip.visibility = View.GONE
-            player.seekTo(at)
-            player.play()
+            player.cancelSkip()
+            if (!pending.toEnd) player.seekTo(pending.position)
+            if (pending.resume) player.play() else player.pause()
         }
     }
     val gestureBanner = TextView(dialog.context).apply {
@@ -425,6 +436,8 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     fun jump(dir: Int, repeated: Boolean = false, precise: Boolean = false) {
         val duration = player.duration.takeIf { it > 0 } ?: video.durationMs
         if (duration <= 0 || !player.isCurrentMediaItemSeekable) return showBanner("当前媒体暂时无法定位")
+        // 遥控器快跳延迟合并，精准定位还要等待确认。按键生效时就结束撤销计时。
+        if (player.cancelSkip()) player.play()
         if (!repeated) previewSteps = 0
         val delta = acceleratedDelta(dir)
         if (precise) {
@@ -697,7 +710,11 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         }
     }
 
-    progress.onSeekStart = { cancelPreview(); handler.removeCallbacks(hide) }
+    progress.onSeekStart = {
+        if (player.cancelSkip()) player.play()
+        cancelPreview()
+        handler.removeCallbacks(hide)
+    }
     progress.onSeekChanged = { value, user ->
         if (user) {
             val duration = player.duration.takeIf { it > 0 } ?: video.durationMs
@@ -734,7 +751,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         info.visibility = View.VISIBLE
         stats.run()
         backButton.visibility = if (root.isInTouchMode) View.VISIBLE else View.GONE
-        if (undoAt == null) skip.visibility = View.GONE
+        if (undo == null) skip.visibility = View.GONE
         if (!pause.isInTouchMode) pause.requestFocus()
         handler.removeCallbacks(refresh)
         refresh.run()
@@ -803,7 +820,10 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
                         downX < width / 2f -> 2
                         else -> 3
                     }
-                    if (gestureMode == 1) cancelPreview()
+                    if (gestureMode == 1) {
+                        if (player.cancelSkip()) player.play()
+                        cancelPreview()
+                    }
                 }
                 when (gestureMode) {
                     1 -> {
@@ -976,7 +996,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
                     key == KeyEvent.KEYCODE_NUMPAD_ENTER || key == KeyEvent.KEYCODE_BUTTON_A
                 val horizontal = key == KeyEvent.KEYCODE_DPAD_LEFT || key == KeyEvent.KEYCODE_DPAD_RIGHT
                 when {
-                    isOk && undoAt != null -> {
+                    isOk && undo != null -> {
                         if (!down && !event.isCanceled) skip.performClick()
                         true
                     }
@@ -1040,12 +1060,12 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         previous.visibility = if (before) View.VISIBLE else View.GONE
         next.visibility = if (after) View.VISIBLE else View.GONE
     }, ::scheduleHide, { name, end ->
-        if (undoAt == null) {
+        if (undo == null) {
             skipEnd = end
             if (skip.text != name.orEmpty()) skip.text = name
             skip.visibility = if (name != null && controls.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         }
-    }, ::performSkip, { undoAt != null }, ::updateBuffering, {
+    }, ::performSkip, { undo != null }, ::updateBuffering, {
         handler.removeCallbacks(refresh)
         settings.unregisterOnSharedPreferenceChangeListener(observer)
         if (android.os.Build.VERSION.SDK_INT >= 18 && root.viewTreeObserver.isAlive) {

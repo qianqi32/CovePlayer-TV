@@ -252,6 +252,8 @@ internal class KernelSession(
     val subtitleConversion get() = prefs.getString("chineseSubs", "保留原文")
     val decoderPrefs = if (prefs.contains("videoDecoder") || prefs.contains("audioDecoder")) prefs else settings
     var seeked: () -> Unit = {}
+    // 取消片末撤销窗口时，返回是否应解除为此临时施加的暂停。
+    var cancelSkip: () -> Boolean = { false }
 
     fun setTempSpeed(rate: Float?) {
         if (tempSpeed != rate) {
@@ -261,11 +263,13 @@ internal class KernelSession(
     }
 
     fun play() {
+        cancelSkip()
         requestedPlay = true
         if (!switching && !refreshRate.holding) active.setPlaying(true) else changed()
     }
 
     fun pause() {
+        cancelSkip()
         requestedPlay = false
         if (!switching) active.setPlaying(false)
     }
@@ -277,10 +281,12 @@ internal class KernelSession(
     }
 
     fun seekTo(position: Long) {
+        val resume = cancelSkip()
         startup.resetProgress()
         lastPosition = position
         if (!switching) active.seekTo(position)
         seeked()
+        if (resume) play()
     }
 
     fun start(explicit: String?) {
@@ -353,6 +359,7 @@ internal class KernelSession(
 
     private fun switchTo(name: String) {
         if (switching || released) return
+        if (cancelSkip()) requestedPlay = true
         tempSpeed = null
         if (::active.isInitialized) {
             lastPosition = currentPosition
@@ -401,6 +408,7 @@ internal class KernelSession(
         next.failed = failure@{ failure ->
             if (released || switching || active !== next || failurePending) return@failure
             failurePending = true
+            if (cancelSkip()) requestedPlay = true
             startup.finish()
             surface.post {
                 if (released || switching || active !== next) return@post

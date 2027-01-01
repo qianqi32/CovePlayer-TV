@@ -106,7 +106,7 @@ internal class PlayerOptions(
         prompt(null, 0)
     }
 
-    private fun markers() {
+    private fun markers(skip: (String, Long) -> Unit) {
         val at = player.currentPosition
         val duration = player.duration
         if (duration <= 0 || !player.isCurrentMediaItemSeekable) {
@@ -118,7 +118,10 @@ internal class PlayerOptions(
         for (opening in listOf(true, false)) {
             val span = range(opening, duration) ?: continue
             val name = if (opening) "片头" else "片尾"
-            options.add("跳过$name   ${time(span.first)} – ${time(span.last + 1)}" to { player.seekTo(span.last + 1) })
+            options.add("跳过$name   ${time(span.first)} – ${time(span.last + 1)}" to {
+                if (opening) skippedIntro = true else skippedCredits = true
+                skip(name, span.last + 1)
+            })
         }
         options.add("标为片头起点" to { draftStart = at })
         if (draftStart != null) options.add("取消本次标记" to { draftStart = null })
@@ -210,6 +213,7 @@ internal class PlayerOptions(
         queue: () -> Unit,
         cast: (() -> Unit)?,
         discTitles: (() -> Unit)?,
+        skip: (String, Long) -> Unit,
         openPanel: ((String) -> Unit)? = null
     ) {
         val options = mutableListOf<Pair<String, () -> Unit>>()
@@ -291,7 +295,7 @@ internal class PlayerOptions(
             choices("字幕与弹幕", listOf("字幕样式" to ::subtitleStyle, "弹幕" to danmaku))
         })
 
-        val chapterItems = mutableListOf<Pair<String, () -> Unit>>("片头片尾" to ::markers)
+        val chapterItems = mutableListOf<Pair<String, () -> Unit>>("片头片尾" to { markers(skip) })
         val at = player.currentPosition
         if (video.chapters.isNotEmpty()) {
             val current = video.chapters.indexOfLast { it.startMs <= at }

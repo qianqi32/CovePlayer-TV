@@ -204,25 +204,13 @@ internal fun Activity.showPlayer(
     var nextPrefetch: java.util.concurrent.Future<*>? = null
     var failure: PlaybackFailure? = null
     var locallyCompleted = false
-    var ended = false
+    val progress = PlaybackProgress()
     var released = false
     var warned = false
     var storageWarned = false
     val app = applicationContext
     val threshold = settings.getString("completion", null)?.removeSuffix("%")?.toIntOrNull()
-    var naturalMs = 0L
-    var previousPosition = -1L
-    var previousTime = 0L
-    fun sampleProgress() {
-        val now = android.os.SystemClock.elapsedRealtime()
-        val position = player.currentPosition
-        val delta = position - previousPosition
-        if (previousPosition >= 0 && delta in 0..((now - previousTime) * player.speed + 1500).toLong()) {
-            naturalMs += delta
-        } else naturalMs = 0L
-        previousPosition = position
-        previousTime = now
-    }
+    fun sampleProgress() = progress.sample(player.currentPosition, android.os.SystemClock.elapsedRealtime(), player.speed)
     val simklWork by lazy { video.seriesId?.let { server?.details(it) } ?: video }
     var simklAction = ""
     fun report(event: Event) {
@@ -230,17 +218,13 @@ internal fun Activity.showPlayer(
         val position = player.currentPosition
         val duration = video.durationMs.takeIf { stream.strm && it > 0 }
             ?: player.duration.takeIf { it > 0 } ?: video.durationMs
-        val nearEnd = duration > 0 && position >= duration - 2000L
-        val stoppedCleanly = event == Event.STOP && failure == null && duration > 0L
-        val reached = threshold != null && position * 100 >= duration * threshold &&
-            naturalMs >= minOf(10_000L, duration / 10) && player.isCurrentMediaItemSeekable
-        // 本地阈值只决定本机续播。服务端与 Trakt 仍接收真实位置，连播只由自然结束触发。
-        val naturalEnd = ended && stoppedCleanly && naturalMs > 0
-        val completed = naturalEnd || stoppedCleanly && if (threshold == null) nearEnd && naturalMs > 0 else reached
-        val syncCompleted = naturalEnd || completed && threshold == null
-        val stopAction = if (!stoppedCleanly || naturalMs == 0L) "pause" else "stop"
-        if (event == Event.STOP) locallyCompleted = completed
-        val reportedPosition = position
+        val stop = if (event == Event.STOP) progress.stop(position, duration, threshold,
+            player.isCurrentMediaItemSeekable, failure != null) else null
+        val completed = stop?.completed == true
+        val syncCompleted = stop?.syncCompleted == true
+        val stopAction = stop?.action ?: "pause"
+        if (stop != null) locallyCompleted = completed
+        val reportedPosition = stop?.position ?: position
         if (server == null) {
             if (stream.method != "DLNA") prefs.edit().putLong("position-${video.id}", if (completed) 0L else reportedPosition).apply()
             return
@@ -501,7 +485,7 @@ internal fun Activity.showPlayer(
                 else if (remote) serverSubs + localSubs + embedded + listOf("卸载外挂字幕" to timeline::clear)
                 else listOf("次字幕 · 外挂与在线" to { choices("顶部次字幕", trackChoices("字幕", destination = second)) }) +
                     timeline.actions() + embeddedDelay + onlineSearch + providers + listOf("加载外挂字幕" to {
-                    val resume = player.playWhenReady
+                    val resume = player.cancelSkip() || player.playWhenReady
                     player.pause()
                     pickSubtitle { uri ->
                         if (!released) {
@@ -521,6 +505,7 @@ internal fun Activity.showPlayer(
         if (host.until > 0) handler.postDelayed(sleep, (host.until - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0))
     }
     armSleep()
+    lateinit var controls: PlayerControls
     fun openPanel(name: String) {
         when (name) {
             "上一集", "下一集" -> if (remoteEpisode != null) {
@@ -530,7 +515,7 @@ internal fun Activity.showPlayer(
             "更多" -> return options.show(danmaku::menu, danmaku.toggleOption(), { openPanel("队列") },
                 castAction?.let { action -> { action(player.currentPosition) } },
                 if (discTitles) ({ openPanel("蓝光标题") }) else null,
-                ::openPanel)
+                controls.skip, ::openPanel)
             "外部播放器" -> {
                 if (stream.hls || bluRay != null || stream.method == "Transcode" || stream.method == "DLNA")
                     return information(name, "仅支持本地文件及直连媒体，暂不支持转码、光盘和投屏。")
@@ -569,9 +554,20 @@ internal fun Activity.showPlayer(
         val tracks = trackChoices(name)
         panel(name, tracks, ::replaceWith)
     }
-    val controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel) {
-        if (!released && player.playbackState == Player.STATE_ENDED) player.changed()
+    fun finishEnded(skippedCredits: Boolean) {
+        if (released || !dialog.isShowing) return
+        val at = if (skippedCredits) player.duration else player.currentPosition
+        val premature = stream.strm && stream.method != "Transcode" && video.durationMs > 0 &&
+            video.durationMs - at > maxOf(10_000L, video.durationMs / 20)
+        if (!started || premature) {
+            failure = PlaybackFailure.PREMATURE
+        } else {
+            if (!skippedCredits) sampleProgress()
+            progress.end(skippedCredits)
+        }
+        if (progress.ended && holdForNext && !host.endOfEpisode) finishSession() else dialog.dismiss()
     }
+    controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel, ::finishEnded)
     val neighborRead = neighbors?.invoke { before, after ->
         if (!released) controls.adjacent(before, after)
     }
@@ -581,8 +577,8 @@ internal fun Activity.showPlayer(
             sampleProgress()
             player.monitorFrames()
             if (!player.isPlaying) return
-            options.updateMarkedSection(controls.updateSkip, controls.skip)
-            handler.postDelayed(this, 500)
+            if (started && player.active.outputReady) options.updateMarkedSection(controls.updateSkip, controls.skip)
+            if (player.isPlaying) handler.postDelayed(this, 500)
         }
     }
     dialog.setContentView(root)
@@ -608,8 +604,8 @@ internal fun Activity.showPlayer(
         if (released) return@finish
         released = true
         handler.removeCallbacks(sleep)
-        TvDiagnostics.record("停止 · 起播=$started 完播=$ended 异常=${failure != null}")
-        val advance = ended && !host.endOfEpisode
+        TvDiagnostics.record("停止 · 起播=$started 完播=${progress.ended} 异常=${failure != null}")
+        val advance = progress.ended && !host.endOfEpisode
         val retain = dialog.isShowing && (replacement != null || (advance && holdForNext))
         remoteControl(null)
         nextPrefetch?.cancel(true)
@@ -666,20 +662,11 @@ internal fun Activity.showPlayer(
             if (started) report(Event.PROGRESS)
         }
         if (player.playbackState == Player.STATE_ENDED && !controls.pendingUndo()) {
-            val premature = stream.strm && stream.method != "Transcode" && video.durationMs > 0 &&
-                video.durationMs - player.currentPosition > maxOf(10_000L, video.durationMs / 20)
-            if (!started || premature) {
-                failure = PlaybackFailure.PREMATURE
-            } else {
-                sampleProgress()
-                ended = naturalMs > 0L
-            }
-            if (ended && holdForNext && !host.endOfEpisode) finishSession() else dialog.dismiss()
+            finishEnded(skippedCredits = false)
         }
     }
     player.seeked = {
-        naturalMs = 0L
-        previousPosition = -1L
+        progress.seeked()
         if (settings.getInt("rangeMiB", 0) > 0) prefetch?.warm(player.currentPosition, null)
         updateMediaSession()
         danmaku.resetClock()
