@@ -32,7 +32,7 @@ import androidx.tv.material3.Text
 import coil.ImageLoader
 
 @Composable
-internal fun LibraryScreen(library: Library, browser: Browser, loader: ImageLoader) {
+internal fun LibraryScreen(library: Library, browser: Browser, loader: ImageLoader, focusTab: Boolean) {
     val query = library.query
     val showNav = query.favorites || query.mediaWall
     val nav = remember { FocusRequester() }
@@ -225,5 +225,5 @@ internal fun LibraryScreen(library: Library, browser: Browser, loader: ImageLoad
             }
         }
     }
-    LaunchedEffect(Unit) { runCatching { first.requestFocus() } }
+    LaunchedEffect(Unit) { runCatching { (if (showNav && focusTab) nav else first).requestFocus() } }
 }

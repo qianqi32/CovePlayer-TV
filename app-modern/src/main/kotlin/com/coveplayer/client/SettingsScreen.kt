@@ -36,7 +36,7 @@ private val toggleOffValues = setOf("关", "已关闭", "已停用", "未启用"
 
 /** CapyPlayer TV 风格完全去框化两栏设置页：无大外框、无行底框、纯白焦点药丸、极简黑白开关。 */
 @Composable
-internal fun Settings(library: Library, browser: Browser) {
+internal fun Settings(library: Library, browser: Browser, nav: FocusRequester?) {
     val sections = remember(library) { settingsSections(browser.settings(library)) }
     val restored = remember(library) { sections.settingsSectionAt(library.actionIndex) } ?: return
     var selected by remember { mutableStateOf(restored) }
@@ -264,7 +264,8 @@ internal fun Settings(library: Library, browser: Browser) {
         }
     }
     LaunchedEffect(library) {
-        if (library.actionIndex < 0) runCatching { categories.getValue(restored).requestFocus() }
+        if (nav != null) nav.requestFocus()
+        else if (library.actionIndex < 0) runCatching { categories.getValue(restored).requestFocus() }
         else runCatching { target(restored).requestFocus() }
     }
 }

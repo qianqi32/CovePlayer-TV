@@ -53,7 +53,10 @@ class MainActivity : ComponentActivity(), AggregatePresenter {
                         }
                     } else {
                         BackHandler { browser.back() }
-                        Catalog(current, browser)
+                        val tabs = remember(browser) { TabNavigation() }
+                        CompositionLocalProvider(LocalTabNavigation provides tabs) {
+                            Catalog(current, browser)
+                        }
                     }
                     aggregate?.invoke()
                     if (status.isNotEmpty() && (browser.restoring || current != null && !adding)) Text(
@@ -128,6 +131,16 @@ private fun Catalog(library: Library, browser: Browser) {
     }
     val homeState = remember(library.server, library.cache.clearGeneration) { HomeState() }
     val details = key(library.server) { androidx.compose.runtime.saveable.rememberSaveableStateHolder() }
+    val tabs = LocalTabNavigation.current
+    val focusTab = remember(library) {
+        val requested = tabs.consume(library.section)
+        if (requested && library.query.home) {
+            homeState.section = Section.Navigation.name
+            homeState.navigation = library.section
+            homeState.vertical = 0
+        }
+        requested
+    }
     val item = library.item
     if (item != null) {
         details.SaveableStateProvider(item.id) {
@@ -154,10 +167,11 @@ private fun Catalog(library: Library, browser: Browser) {
                 q.resources -> ResourceScreen(library, browser, loader, homeState.artwork)
                 q.folderPicker -> MediaFolderScreen(library, browser, loader)
                 q.settings -> Column(Modifier.fillMaxSize()) {
-                    HomeNavigation(library, loader, browser, remember { FocusRequester() }) {}
-                    Settings(library, browser)
+                    val nav = remember { FocusRequester() }
+                    HomeNavigation(library, loader, browser, nav) {}
+                    Settings(library, browser, if (focusTab) nav else null)
                 }
-                else -> LibraryScreen(library, browser, loader)
+                else -> LibraryScreen(library, browser, loader, focusTab)
             }
         }
     }

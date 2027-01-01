@@ -70,6 +70,17 @@ private val base = TvColors.Background
 private val pill = TvShapes.Pill
 private val tile = TvShapes.Md
 
+internal class TabNavigation {
+    var pending: String? = null
+    fun consume(section: String): Boolean {
+        val match = section == pending
+        pending = null
+        return match
+    }
+}
+
+internal val LocalTabNavigation = staticCompositionLocalOf<TabNavigation> { error("Missing navigation") }
+
 internal class HomeState {
     var section = Section.Feature.name
     var vertical = 0
@@ -513,6 +524,19 @@ internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Brow
     val icons = remember { linkedMapOf("首页" to R.drawable.nav_home, "媒体库" to R.drawable.nav_library,
         "收藏" to R.drawable.nav_favorite, "搜索" to R.drawable.nav_search, "设置" to R.drawable.nav_settings) }
     val entry = home?.navigation ?: library.section
+    val tabs = LocalTabNavigation.current
+    var restoringTab by remember(library) { mutableStateOf(home?.navigation) }
+    var pending by remember(library) { mutableStateOf<String?>(null) }
+    fun select(label: String) {
+        pending = null
+        tabs.pending = label.takeUnless { it == "搜索" }
+        nav.getValue(label)()
+    }
+    LaunchedEffect(pending) {
+        val label = pending ?: return@LaunchedEffect
+        delay(150)
+        if (pending == label) select(label)
+    }
     Box(Modifier.fillMaxWidth().padding(horizontal = TvDesign.SAFE_H.dp, vertical = 18.dp)) {
         var accountFocus by remember { mutableStateOf(false) }
         var serverMenuOpen by remember { mutableStateOf(false) }
@@ -620,11 +644,19 @@ internal fun HomeNavigation(library: Library, loader: ImageLoader, browser: Brow
                         .then(if (label == entry || home == null && selected) Modifier.focusRequester(target) else Modifier)
                         .onFocusChanged {
                             focused = it.isFocused
-                            if (focused) { home?.navigation = label; focus() }
+                            if (focused) {
+                                val restored = restoringTab == label
+                                restoringTab = null
+                                home?.navigation = label
+                                focus()
+                                pending = label.takeUnless { selected || restored || it == "搜索" }
+                            } else if (pending == label) {
+                                pending = null
+                            }
                         }
                         .clip(pill)
                         .background(fill)
-                        .clickable(onClick = nav.getValue(label))
+                        .clickable { select(label) }
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
