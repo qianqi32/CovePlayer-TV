@@ -10,8 +10,20 @@ internal fun mcpSecret(): String {
     return bytes.joinToString("") { (256 + (it.toInt() and 255)).toString(16).substring(1) }
 }
 
-private val sensitive = Regex("""(?i)://|(?:token|api[_-]?key|secret|password|authorization|cookie|passwd|credential|signature)\s*[:=]|bearer\s|[\w.-]+:[^\s]+@|[A-Za-z0-9_-]{32,}""")
-internal fun mcpText(text: String) = if (sensitive.containsMatchIn(text)) "[redacted]" else text.take(1000)
+private val mediaId = Regex("[A-Za-z0-9_./:~+-]+")
+private val directUrl = Regex("(?i)^(?:https?|file):")
+internal fun validMcpItemId(id: String) = id.length <= 256 && mediaId.matches(id) &&
+    ".." !in id && !id.startsWith("//") && !directUrl.containsMatchIn(id)
+
+private val userInfo = Regex("""(://|(?:^|[\s(])(?=[^/\s?#@:]+:))[^/\s?#@]+@""")
+private val cookie = Regex("""(?i)(\b(?:set-cookie|cookie)\s*:\s*)[^\s;，。]+(?:[ \t]*;[ \t]*[^\s;=，。]+=[^\s;，。]*)*""")
+private val credential = Regex("""(?i)(\b(?:(?:x-emby-|x-plex-|x-mediabrowser-|access[_-]|refresh[_-]|auth[_-]?)?token|api[_-]?key|secret|password|authorization|cookie|passwd|credential|signature)["']?\s*[:=]\s*|\bbearer\s+)(?:(?:basic|bearer)\s+)?(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&#,;"'，。；]+)""")
+
+internal fun mcpText(text: String): String {
+    val safe = userInfo.replace(text) { it.groupValues[1] + "[redacted]@" }
+    val headers = cookie.replace(safe) { it.groupValues[1] + "[redacted]" }
+    return credential.replace(headers) { it.groupValues[1] + "[redacted]" }.take(1000)
+}
 
 internal class McpProtocol(
     val platform: String, val version: String,
@@ -38,7 +50,8 @@ internal class McpProtocol(
             when (field.getString("type")) {
                 "string" -> {
                     if (value !is String || value.isBlank() || value.length > 256) return false
-                    if (key in listOf("itemId", "serverId") && !value.matches(Regex("[a-zA-Z0-9_-]+"))) return false
+                    if (key == "itemId" && !validMcpItemId(value)) return false
+                    if (key == "serverId" && !value.matches(Regex("[a-zA-Z0-9_-]+"))) return false
                 }
                 "boolean" -> if (value !is Boolean) return false
                 else -> {

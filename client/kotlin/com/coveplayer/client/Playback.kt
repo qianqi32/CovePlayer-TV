@@ -784,7 +784,7 @@ internal fun Activity.showPlayer(
             val source = video.sources.firstOrNull { it.id == stream.sourceId }
             org.json.JSONObject().put("speed", player.speed.toDouble()).put("engine", mcpText(player.active.name))
                 .put("owner", server?.account?.deviceId)
-                .put("itemId", video.id.takeIf { server != null && it.matches(Regex("[a-zA-Z0-9_-]+")) })
+                .put("itemId", video.id.takeIf { server != null && validMcpItemId(it) })
                 .put("episodeLabel", "S" + video.seasonNumber + "E" + video.episodeNumber)
                 .put("danmakuEnabled", prefs.getBoolean("dmEnabled", false))
                 .put("diagnostics", org.json.JSONObject().put("resolution", mcpText(source?.resolution.orEmpty()))

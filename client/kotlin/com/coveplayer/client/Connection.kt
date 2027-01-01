@@ -127,6 +127,9 @@ private val api = http.newBuilder()
     .build()
 
 internal val transport = serverTransport { it.execute() }
+internal val mcpProbeTransport by lazy {
+    serverTransport(api.newBuilder().callTimeout(1200, TimeUnit.MILLISECONDS).build()) { it.execute() }
+}
 
 @Suppress("DEPRECATION_ERROR")
 private fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call) -> okhttp3.Response): Transport {

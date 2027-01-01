@@ -96,7 +96,8 @@ internal class McpServer(port: Int, private val token: String, val protocol: Mcp
         val ip = socket.inetAddress
         if (!(ip.isLoopbackAddress || ip is Inet4Address && ip.isSiteLocalAddress)) return reply(socket, 403)
         val input = socket.getInputStream().buffered()
-        val (method, path) = line(input).split(" ")
+        val (method, target) = line(input).split(" ")
+        val path = target.substringBefore('?')
         val headers = mutableMapOf<String, String>()
         var size = 0
         while (true) {
@@ -105,13 +106,17 @@ internal class McpServer(port: Int, private val token: String, val protocol: Mcp
             size += field.length
             require(size <= 32768 && field.contains(':'))
             val key = field.substringBefore(':').lowercase(Locale.US)
-            require(headers.put(key, field.substringAfter(':').trim()) == null)
+            val value = field.substringAfter(':').trim()
+            if (key == "origin" && !validOrigin(value)) return reply(socket, 403)
+            if (key in headers) require(key !in uniqueHeaders) else headers[key] = value
         }
-        if (!local(headers["host"]?.substringBefore(':')) || headers["origin"]?.let { !validOrigin(it) } == true) return reply(socket, 403)
+        if (!local(headers["host"]?.substringBefore(':'))) return reply(socket, 403)
         if (method == "GET" && path == "/health") return reply(socket, 200, JSONObject().put("ok", true)
             .put("app", "CovePlayer").put("platform", protocol.platform).put("version", protocol.version).toString())
         if (path != "/mcp") return reply(socket, 404)
-        if (token.isBlank() || !MessageDigest.isEqual("Bearer $token".toByteArray(), headers["authorization"].orEmpty().toByteArray())) return reply(socket, 401)
+        val auth = headers["authorization"].orEmpty()
+        if (token.isBlank() || !auth.startsWith("Bearer ", ignoreCase = true) ||
+            !MessageDigest.isEqual(token.toByteArray(), auth.substring(7).toByteArray())) return reply(socket, 401)
         if (method != "POST" && method != "DELETE") return reply(socket, 405)
         val key = headers["mcp-session-id"]
         synchronized(sessions) {
@@ -143,6 +148,7 @@ internal class McpServer(port: Int, private val token: String, val protocol: Mcp
     }
 
     companion object {
+        private val uniqueHeaders = setOf("content-length", "host", "authorization", "transfer-encoding", "mcp-session-id")
         fun local(host: String?): Boolean {
             if (host == "localhost") return true
             if (host == null || !host.matches(Regex("""(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}"""))) return false
@@ -152,7 +158,7 @@ internal class McpServer(port: Int, private val token: String, val protocol: Mcp
         fun validOrigin(raw: String) = runCatching {
             val origin = URI(raw)
             origin.scheme in listOf("http", "https") && origin.userInfo == null && origin.path.isNullOrEmpty() &&
-                origin.query == null && origin.fragment == null && local(origin.host)
+                origin.query == null && origin.fragment == null && (local(origin.host) || origin.host == "[::1]" || origin.host == "::1")
         }.getOrDefault(false)
     }
 }

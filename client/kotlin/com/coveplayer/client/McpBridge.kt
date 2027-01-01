@@ -7,10 +7,36 @@ import android.os.Looper
 import com.coveplayer.core.Query
 import com.coveplayer.core.Video
 import java.util.Calendar
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import org.json.JSONArray
 import org.json.JSONObject
+
+// 整批共用截止时间，避免按离线服务器数量累加等待。
+internal fun probeMcpServers(ids: List<String>, timeoutMs: Long = 1800, verify: (String) -> Unit): List<Boolean> {
+    if (ids.isEmpty()) return emptyList()
+    val pool = Executors.newFixedThreadPool(minOf(6, ids.size))
+    try {
+        val jobs = ids.map { id -> Callable {
+            try {
+                verify(id)
+                true
+            } catch (_: Exception) { false }
+        } }
+        return pool.invokeAll(jobs, timeoutMs, TimeUnit.MILLISECONDS).map { !it.isCancelled && it.get() }
+    } finally {
+        pool.shutdownNow()
+    }
+}
+
+internal fun mcpTrackCommand(kind: String, index: Int, choices: List<Pair<String, () -> Unit>>,
+    disable: (String) -> Unit): () -> Unit {
+    if (index == -1 && kind != "audio") return { disable(kind) }
+    require(index in choices.indices) { "轨道下标越界" }
+    return choices[index].second
+}
 
 internal class McpBridge(context: Context, private val accounts: Accounts,
     private val current: () -> RemotePlayback?, private val launch: (String, String, Long?) -> Unit) {
@@ -27,7 +53,7 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
     }
 
     private fun summary(card: Accounts.Card, v: Video): JSONObject {
-        require(v.id.matches(Regex("[a-zA-Z0-9_-]+")))
+        require(validMcpItemId(v.id))
         return JSONObject().put("serverId", alias(card.id)).put("serverName", mcpText(card.serverName))
             .put("itemId", v.id).put("type", mcpText(v.kind)).put("title", mcpText(v.title))
             .put("seriesName", mcpText(v.seriesName)).put("overview", mcpText(v.overview))
@@ -53,14 +79,15 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
         }
         val cards = accounts.cards().filter { !accounts.hidden(it.id) && (!a.has("serverId") || alias(it.id) == a.getString("serverId")) }
         if (a.has("serverId")) require(cards.size == 1)
-        if (name == "list_servers") return JSONArray(cards.map {
-            val connected = try {
-                accounts.get(it.id).server().verifySession()
-                true
-            } catch (_: Exception) { false }
-            JSONObject().put("serverId", alias(it.id)).put("name", mcpText(it.alias.ifBlank { it.serverName }))
-                .put("kind", if (it.jellyfin) "jellyfin" else "emby").put("connected", connected)
-        })
+        if (name == "list_servers") {
+            val connected = probeMcpServers(cards.map { it.id }) { id ->
+                accounts.get(id).server(mcpProbeTransport).verifySession()
+            }
+            return JSONArray(cards.mapIndexed { i, card ->
+                JSONObject().put("serverId", alias(card.id)).put("name", mcpText(card.alias.ifBlank { card.serverName }))
+                    .put("kind", if (card.jellyfin) "jellyfin" else "emby").put("connected", connected[i])
+            })
+        }
         if (name == "search_media" || name == "get_continue_watching") {
             val search = name == "search_media"
             val limit = a.optInt("limit", if (search) 20 else 15)
@@ -70,7 +97,7 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
             val rows = cards.flatMap { card ->
                 val account = accounts.get(card.id)
                 val page = account.server().browse(if (search) Query(search = a.getString("query"), type = type) else Query(resume = true), limit)
-                page.videos.map { summary(card, it).apply { check(!toString().contains(account.token)) } }
+                page.videos.filter { validMcpItemId(it.id) }.map { summary(card, it).apply { check(!toString().contains(account.token)) } }
             }
             return JSONArray((if (search) rows else rows.sortedByDescending { it.optString("lastPlayedAt") }).take(limit))
         }
@@ -81,7 +108,7 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
         require(v.id == id)
         if (name == "play_media") {
             val target = if (v.series) checkNotNull(server.episodeToPlay(id)) else v
-            require(target.id.matches(Regex("[a-zA-Z0-9_-]+")))
+            require(validMcpItemId(target.id))
             val at = if (a.optBoolean("fromStart")) 0L else if (a.has("positionSeconds")) (1000 * a.getDouble("positionSeconds")).toLong() else null
             launch(card.id, target.id, at)
             return JSONObject().put("accepted", true)
@@ -95,8 +122,8 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
             JSONObject().put("index", it.index).put("language", mcpText(it.language)).put("codec", mcpText(it.codec))
         })
         val episodes = if (v.series) server.browse(Query(seriesId = id), 100).videos else emptyList()
-        return summary(card, v).put("episodes", JSONArray(episodes.filter { !a.has("seasonNumber") ||
-            it.seasonNumber == a.getInt("seasonNumber") }.map { summary(card, it) }))
+        return summary(card, v).put("episodes", JSONArray(episodes.filter { validMcpItemId(it.id) &&
+            (!a.has("seasonNumber") || it.seasonNumber == a.getInt("seasonNumber")) }.map { summary(card, it) }))
             .put("versions", JSONArray(v.sources.take(20).map {
                 JSONObject().put("resolution", mcpText(it.resolution)).put("codec", mcpText(it.codec))
                     .put("audioTracks", tracks(it.audio)).put("subtitleTracks", tracks(it.subtitles))
@@ -134,8 +161,7 @@ internal class McpBridge(context: Context, private val accounts: Accounts,
         if (name == "select_track") {
             val commands = listOf("audio", "subtitle", "secondarySubtitle").mapNotNull { kind ->
                 val key = kind + "Index"
-                if (!a.has(key)) null else if (a.getInt(key) == -1) ({ remote.disable(kind) })
-                else remote.choices(kind)[a.getInt(key)].second
+                if (!a.has(key)) null else mcpTrackCommand(kind, a.getInt(key), remote.choices(kind), remote.disable)
             }
             commands.forEach { it() }
             if (a.has("danmakuEnabled")) remote.danmaku(a.getBoolean("danmakuEnabled"))
