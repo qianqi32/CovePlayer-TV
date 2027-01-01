@@ -101,6 +101,8 @@ struct Session {
                     option.substr(delimiter + 1).c_str()) < 0) return false;
         }
         if (mpv_initialize(mpv) < 0) return false;
+        // 随包 libmpv 在正常视频输出时按帧发送 TICK，默认未订阅。
+        if (mpv_request_event(mpv, MPV_EVENT_TICK, 1) < 0) return false;
         passthroughRequested = passthrough && passthrough[0] != '\0' &&
             mpv_set_property_string(mpv, "audio-spdif", passthrough) >= 0;
         const char* cmd[] = {"loadfile", url, nullptr};
@@ -111,6 +113,7 @@ struct Session {
         while (auto* event = mpv_wait_event(mpv, 0)) {
             if (event->event_id == MPV_EVENT_NONE) break;
             if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) loaded = true;
+            if (event->event_id == MPV_EVENT_TICK) ++decoded;
             if (event->event_id == MPV_EVENT_COMMAND_REPLY && event->error < 0 && terminal >= 0) {
                 mpvError = event->error;
                 terminal = -1;
@@ -233,7 +236,11 @@ JNIEXPORT void JNICALL JNI(poll)(JNIEnv* env, jobject, jlong handle, jlongArray 
         if (s.mpv) {
             values[1] = static_cast<jlong>(s.number("time-pos") * 1000);
             values[2] = static_cast<jlong>(s.number("duration") * 1000);
-            values[4] = static_cast<jlong>(s.number("video-pts") * 1000);
+            // 暂停或无视频时也可能收到 TICK。用 VO 当前帧属性是否可读确认出画，
+            // 逐行视频的 interlaced 值为 false 同样有效。计数从 1 开始，0 表示尚未出帧。
+            int interlaced = 0;
+            if (mpv_get_property(s.mpv, "video-frame-info/interlaced", MPV_FORMAT_FLAG, &interlaced) >= 0)
+                values[4] = s.decoded.load() + 1;
             values[3] = static_cast<jlong>(s.number("demuxer-cache-duration") * 1000);
         } else {
             values[1] = s.mdk->position();
