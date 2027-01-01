@@ -33,6 +33,12 @@ internal val videoCodecs by lazy {
     codecs.toSet()
 }
 
+internal fun declaredVideoCodecs(prefs: android.content.SharedPreferences): Set<String> {
+    val kernel = prefs.getString("kernel", AUTO)
+    if (kernel == "MPV" || kernel == "MDK") return setOf("h264", "hevc", "av1", "vp9", "vp8", "mpeg4", "mpeg2video", "dolby-vision")
+    return videoCodecs
+}
+
 internal data class RemotePlaybackState(val title: String, val position: Long, val duration: Long,
                                        val state: String, val seekable: Boolean)
 

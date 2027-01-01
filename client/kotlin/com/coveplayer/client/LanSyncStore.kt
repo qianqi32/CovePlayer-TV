@@ -14,7 +14,7 @@ internal class LanSyncStore(context: Context) {
     data class Pairing(val id: String, val key: ByteArray, val expiresAt: Long)
 
     fun createPairing(): Pairing {
-        val id = randomBytes(12)
+        val id = encode(randomBytes(12))
         val key = randomBytes(32)
         val expires = System.currentTimeMillis() + 60_000L
         prefs.edit().putString("pair:$id", encode(key)).putLong("pair-exp:$id", expires).apply()

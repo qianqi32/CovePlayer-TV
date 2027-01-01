@@ -49,6 +49,7 @@ internal object ProfileBackup {
         "secondarySize" to setOf("小", "标准", "大"),
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),
+        "subtitlePreset" to setOf("影院默认", "动漫描边", "黑底高对比", "柔和护眼", "纯净大字"),
         "homeType" to setOf("Movie,Series", "Movie,Series,Episode", "Movie", "Series", "Episode"),
         "refreshRateMode" to RefreshRateMode.entries.map { it.name }.toSet()
     )

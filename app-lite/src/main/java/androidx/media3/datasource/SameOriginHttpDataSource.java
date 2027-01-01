@@ -58,7 +58,7 @@ public final class SameOriginHttpDataSource extends DefaultHttpDataSource {
 
     @Override
     HttpURLConnection openConnection(URL url) throws IOException {
-        if (!server.allowsResource(url.toString())) {
+        if (url.getUserInfo() != null || !("http".equalsIgnoreCase(url.getProtocol()) || "https".equalsIgnoreCase(url.getProtocol()))) {
             throw new IOException("媒体地址超出允许的连接范围");
         }
         target = URI.create(url.getProtocol() + "://" + url.getAuthority());
@@ -70,6 +70,7 @@ public final class SameOriginHttpDataSource extends DefaultHttpDataSource {
                 connection.setRequestProperty(header.getKey(), header.getValue());
             }
         }
+        connection.setRequestProperty("Accept-Encoding", "identity");
         if (Build.VERSION.SDK_INT < 21 && connection instanceof HttpsURLConnection) {
             // Android 4.x 的系统连接默认协议可能与登录不同，沿用 OkHttp 选择的 TLS 上下文。
             ((HttpsURLConnection) connection).setSSLSocketFactory(sockets);

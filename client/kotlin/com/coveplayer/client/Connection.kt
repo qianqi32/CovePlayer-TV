@@ -255,17 +255,26 @@ internal fun openLibrary(context: android.content.Context, server: Server, query
 @Suppress("DEPRECATION_ERROR")
 internal fun HttpsOrigin.resourceClient(headers: Map<String, String>, playback: Boolean = false) = http.newBuilder()
         .proxySelector(AppProxy.Selector(endpoint, playback))
+        .apply { if (playback) protocols(listOf(okhttp3.Protocol.HTTP_1_1)) }
         .followRedirects(true)
-        .followSslRedirects(cleartext)
+        .followSslRedirects(playback || cleartext)
         .addNetworkInterceptor { chain ->
             val request = chain.request().newBuilder()
+            if (playback) request.header("Accept-Encoding", "identity")
             val url = chain.request().url().toString()
-            if (!allowsResource(url)) throw IOException("媒体地址超出允许的连接范围")
+            val target = okhttp3.HttpUrl.parse(url)
+            if (target == null || target.username().isNotEmpty() || target.scheme() !in listOf("http", "https") ||
+                !playback && !allowsResource(url)) throw IOException("媒体地址超出允许的连接范围")
             val sameOrigin = sameServer(url)
+            if (playback && request.build().header("Range") == null) request.header("Range", "bytes=0-")
             headers.forEach { (key, value) ->
                 if (sameOrigin) request.header(key, value) else request.removeHeader(key)
             }
-            chain.proceed(request.build())
+            val first = chain.proceed(request.build())
+            if (playback && first.code() in listOf(400, 416) && chain.request().header("Range") == null) {
+                first.close()
+                chain.proceed(request.removeHeader("Range").build())
+            } else first
         }.build()
 
 fun failureMessage(error: Throwable): String = when (error) {

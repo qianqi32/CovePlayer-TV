@@ -501,7 +501,7 @@ class Browser(
                 if (visible && library === next && player == null && !busy) {
                     detailWarm = PlaybackPrefetch.warmNext(activity.applicationContext, next.server, amount) {
                         next.server.playback(detail.copy(positionMs = at), false, audioCodecs(), baselineOnly(),
-                            videoCodecs = videoCodecs, allowDolbyVision = policy::preserve, dolbyVisionBaseLayer = policy::baseLayer, sourceOrder = sourceOrder)
+                            videoCodecs = declaredVideoCodecs(prefs), allowDolbyVision = policy::preserve, dolbyVisionBaseLayer = policy::baseLayer, sourceOrder = sourceOrder)
                     }
                 }
             }, 450)
@@ -4389,7 +4389,7 @@ class Browser(
                 fun negotiate(forceTranscode: Boolean, version: String?) =
                     server.playback(item.copy(positionMs = startPosition), forceTranscode, audioCodecs(), baselineOnly(),
                         version, audio, subtitle, listOf(6000000, 6000000, 3000000, 1000000)[mode],
-                        videoCodecs, { !request.retryBaseLayer && dolbyPolicy.preserve(it) }, dolbyPolicy::baseLayer,
+                        declaredVideoCodecs(prefs), { !request.retryBaseLayer && dolbyPolicy.preserve(it) }, dolbyPolicy::baseLayer,
                         allowDiscImage = IsoNative.available, sourceOrder = order)
                 val stream = negotiate(transcode, source)
                 val uri = android.net.Uri.parse(stream.url)
@@ -4460,7 +4460,7 @@ class Browser(
                             server.adjacentEpisode(series, item.id, true)?.let { next ->
                                 val position = resumePosition(next.positionMs)
                                 server.playback(next.copy(positionMs = position), false, codecs, baseline,
-                                    videoCodecs = videoCodecs, allowDolbyVision = dolbyPolicy::preserve,
+                                    videoCodecs = declaredVideoCodecs(prefs), allowDolbyVision = dolbyPolicy::preserve,
                                     dolbyVisionBaseLayer = dolbyPolicy::baseLayer, sourceOrder = order)
                             }
                         }

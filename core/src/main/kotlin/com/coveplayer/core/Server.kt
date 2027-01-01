@@ -131,7 +131,9 @@ class Server(address: String, private val deviceId: String, private val transpor
     lateinit var account: Account
         private set
     private val userId get() = account.userId.encoded()
-    var headers = mapOf("Authorization" to client, "X-Emby-Authorization" to client)
+    var headers = mapOf("Authorization" to client, "X-Emby-Authorization" to client,
+        "X-Emby-Client" to "CovePlayer TV", "X-Emby-Device-Name" to "Android TV",
+        "X-Emby-Device-Id" to deviceId, "X-Emby-Client-Version" to "0.1.0")
         private set
 
     fun sameServer(url: String) = origin.sameServer(url)
@@ -190,7 +192,8 @@ class Server(address: String, private val deviceId: String, private val transpor
         val token = result.text("AccessToken")
         if (token.isBlank() || id.isBlank()) throw ServerError("登录响应缺少会话信息")
         // 与 CovePlayer 一致，登录后再识别服务类型。部分 Emby 代理未开放公开信息接口。
-        val info = optionalInfo { transport.request("$base/System/Info/Public", mapOf("X-Emby-Token" to token), null, false) }
+        val info = optionalInfo { transport.request("$base/System/Info/Public",
+            headers + mapOf("X-Emby-Token" to token), null, false) }
         val jellyfin = info?.text("ProductName")?.takeIf { it.isNotBlank() }
             ?.contains("Jellyfin", ignoreCase = true) ?: jellyfinHint
         val serverId = result.text("ServerId").ifBlank { user.text("ServerId") }.ifBlank { info?.text("Id").orEmpty() }
@@ -202,7 +205,19 @@ class Server(address: String, private val deviceId: String, private val transpor
         val token = saved.token
         if (token.isBlank() || saved.userId.isBlank()) throw ServerError("登录响应缺少会话信息")
         account = saved
-        headers = headers + mapOf("Authorization" to "$client, Token=\"$token\"", "X-Emby-Token" to token)
+        headers = headers + mapOf("Authorization" to "$client, Token=\"$token\"", "X-Emby-Token" to token) +
+            if (saved.jellyfin) mapOf("X-Emby-Language" to "zh-cn") else emptyMap()
+    }
+
+    internal fun authenticatedMediaUrl(url: String): String {
+        if (!sameServer(url) || account.token.isBlank()) return url
+        val uri = try { URI(url) } catch (_: java.net.URISyntaxException) { return url }
+        val query = uri.rawQuery.orEmpty()
+        if (query.split('&').any { it.substringBefore('=').replace("_", "").equals("apikey", true) }) return url
+        val key = if (account.jellyfin) "ApiKey" else "api_key"
+        val suffix = "$key=${account.token.encoded()}"
+        return url.substringBefore('#') + (if (query.isBlank()) "?" else "&") + suffix +
+            url.substringAfter('#', "").let { if (it.isBlank()) "" else "#$it" }
     }
 
     private fun optionalInfo(fetch: () -> JSONObject): JSONObject? = try {
@@ -962,7 +977,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             val directory = bluRayDirectory(source) != null
             if (source.text("VideoType").equals("BluRay", true) && !directory && !bluRayFile(source)) return@firstOrNull false
             val video = videoStream(source)
-            val codec = video?.text("Codec")?.lowercase()
+            val codec = video?.text("Codec")?.lowercase()?.let(::normalizeCodec)
             val dv = video?.dolbyVision()
             val compatible = if (dv != null) !dv.rangeType.equals("DOVIInvalid", true) &&
                 (allowDolbyVision(dv) || !directory && baseLayer(source, dv) != null)
@@ -1038,7 +1053,9 @@ class Server(address: String, private val deviceId: String, private val transpor
                 path.endsWith(".mpls", true) && Regex("/BDMV/PLAYLIST/", RegexOption.IGNORE_CASE).containsMatchIn(path)
             }
         val required = source.optJSONObject("RequiredHttpHeaders") ?: JSONObject()
-        val extra = required.keys().asSequence().associateWith { required.getString(it) }
+        val blockedHeaders = setOf("authorization", "x-emby-token", "x-emby-authorization", "user-agent")
+        val extra = required.keys().asSequence().filter { it.lowercase() !in blockedHeaders }
+            .associateWith { required.getString(it) }
         val isHls = url.substringBefore('?').endsWith(".m3u8", true) ||
             (method == "Transcode" && source.text("TranscodingSubProtocol").ifBlank { "hls" }.equals("hls", true))
         val sourceStreams = source.optJSONArray("MediaStreams") ?: JSONArray()
@@ -1064,7 +1081,7 @@ class Server(address: String, private val deviceId: String, private val transpor
             val subPath = delivery.ifBlank {
                 "/Videos/${video.id.encoded()}/${id.encoded()}/Subtitles/$subIndex/0/Stream.$ext"
             }
-            val subUrl = runCatching { mediaUrl(subPath.trim()) }.getOrNull() ?: return@mapNotNull null
+            val subUrl = runCatching { authenticatedMediaUrl(mediaUrl(subPath.trim())) }.getOrNull() ?: return@mapNotNull null
             val lang = entry.text("Language").ifBlank { null }
             val label = entry.text("DisplayTitle").ifBlank {
                 listOf("#$subIndex", lang.orEmpty(), codec).filter { it.isNotBlank() }.joinToString(" ")
@@ -1079,14 +1096,16 @@ class Server(address: String, private val deviceId: String, private val transpor
             val audioIndex = entry.optInt("Index", -1)
             if (audioIndex < 0) return@mapNotNull null
             val codec = entry.text("Codec").lowercase()
-            val audioUrl = runCatching { mediaUrl(delivery.trim()) }.getOrNull() ?: return@mapNotNull null
+            val audioUrl = runCatching { authenticatedMediaUrl(mediaUrl(delivery.trim())) }.getOrNull() ?: return@mapNotNull null
             val lang = entry.text("Language").ifBlank { null }
             val label = entry.text("DisplayTitle").ifBlank {
                 listOf("#$audioIndex", lang.orEmpty(), codec).filter { it.isNotBlank() }.joinToString(" ")
             }
             ExternalAudio(audioIndex, label, audioUrl, lang)
         }
-        return Stream(url, extra + headers, isHls,
+        val authenticatedUrl = authenticatedMediaUrl(url)
+        val streamHeaders = if (sameServer(url)) extra + headers else extra
+        return Stream(authenticatedUrl, streamHeaders, isHls,
             video.id, id, result.text("PlaySessionId"), method, video.positionMs,
             audio ?: source.optInt("DefaultAudioStreamIndex").takeUnless { source.isNull("DefaultAudioStreamIndex") },
             subtitle ?: source.optInt("DefaultSubtitleStreamIndex").takeUnless { source.isNull("DefaultSubtitleStreamIndex") },
@@ -1103,9 +1122,8 @@ class Server(address: String, private val deviceId: String, private val transpor
             throw ServerError("服务器返回的播放地址格式无效")
         }
         if (uri.isAbsolute) {
-            if (!origin.allowsResource(uri.toString())) {
-                throw ServerError("播放地址须使用 HTTPS 或当前局域网服务器的 HTTP 地址")
-            }
+            if (uri.userInfo != null || uri.scheme?.lowercase() !in setOf("http", "https"))
+                throw ServerError("服务器返回的播放地址格式无效")
             if (!sameServer(uri.toString())) return uri.toString()
         }
         // 保留签名参数和线路选择，避免反向代理子路径及 /emby 重复拼接。
@@ -1117,5 +1135,11 @@ class Server(address: String, private val deviceId: String, private val transpor
             else -> base
         }
         return root + route + (uri.rawQuery?.let { "?$it" } ?: "")
+    }
+
+    private fun normalizeCodec(codec: String): String = when (codec.lowercase().substringBefore('.')) {
+        "h265", "hev1", "hvc1", "x265" -> "hevc"
+        "avc", "avc1", "x264" -> "h264"
+        else -> codec.lowercase()
     }
 }
