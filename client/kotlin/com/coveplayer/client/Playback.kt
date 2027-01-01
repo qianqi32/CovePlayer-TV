@@ -221,6 +221,7 @@ internal fun Activity.showPlayer(
         }
     } else null
     fun updateMediaSession() {
+        if (android.os.Build.VERSION.SDK_INT < 21) return
         val session = mediaSession ?: return
         val state = when {
             player.playbackState == Player.STATE_ENDED -> android.media.session.PlaybackState.STATE_STOPPED
@@ -665,7 +666,7 @@ internal fun Activity.showPlayer(
         if (started) report(Event.STOP)
         controls.release()
         val position = if (started) player.currentPosition else stream.positionMs
-        mediaSession?.run { isActive = false; release() }
+        if (android.os.Build.VERSION.SDK_INT >= 21) mediaSession?.run { isActive = false; release() }
         if (retain) host.hold(dialog, onTransitionCancelled) else {
             host.cancel()
             if (dialog.isShowing) dialog.dismiss()

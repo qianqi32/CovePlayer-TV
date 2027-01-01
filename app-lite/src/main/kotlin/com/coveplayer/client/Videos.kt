@@ -101,7 +101,10 @@ internal class Videos(private val videos: List<Video>, private val loader: Picas
             paintFocus(active)
             view.animate().scaleX(if (active) TvDesign.FOCUS_SCALE_CARD else 1f).scaleY(if (active) TvDesign.FOCUS_SCALE_CARD else 1f)
                 .setDuration(TvDesign.ANIM_FOCUS_MS.toLong()).start()
-            if (active) focus(position)
+            if (active) {
+                val index = holder.bindingAdapterPosition
+                if (index in videos.indices) focus(index)
+            }
         }
         holder.itemView.setOnClickListener { play(video) }
         holder.itemView.setOnLongClickListener { menu(video); true }

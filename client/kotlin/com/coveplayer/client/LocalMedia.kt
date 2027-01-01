@@ -117,8 +117,10 @@ internal class LocalMedia(private val activity: Activity) {
 
     fun read(uri: Uri, folder: Boolean, persist: Boolean): Entry {
         if (uri.scheme != "content") throw ServerError("请选择系统文件提供器中的视频或目录")
-        val document = if (folder) DocumentsContract.buildDocumentUriUsingTree(uri,
-            DocumentsContract.getTreeDocumentId(uri)) else uri
+        val document = if (folder) {
+            if (Build.VERSION.SDK_INT < 21) throw ServerError("系统目录授权需要 Android 5.0 或更高版本")
+            DocumentsContract.buildDocumentUriUsingTree(uri, DocumentsContract.getTreeDocumentId(uri))
+        } else uri
         val name = resolver.query(document, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
             if (it.moveToFirst()) it.getString(0) else null
         } ?: document.lastPathSegment?.substringAfterLast('/') ?: "本地视频"
@@ -252,6 +254,7 @@ internal class LocalMedia(private val activity: Activity) {
         }
         if (folder.uri.scheme == "smb") return smb(folder).list(folder, ::accept)
         if (folder.source.isNotEmpty()) return webDav(folder).list(folder, ::accept)
+        if (Build.VERSION.SDK_INT < 21) throw ServerError("系统目录授权需要 Android 5.0 或更高版本")
         val uri = DocumentsContract.buildChildDocumentsUriUsingTree(folder.uri, DocumentsContract.getDocumentId(folder.uri))
         val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, OpenableColumns.DISPLAY_NAME,
             DocumentsContract.Document.COLUMN_MIME_TYPE)

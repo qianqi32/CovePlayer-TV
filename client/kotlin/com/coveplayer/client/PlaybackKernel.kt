@@ -89,6 +89,7 @@ private val encodedAudioNames = mapOf(
     AudioFormat.ENCODING_DOLBY_TRUEHD to "TrueHD"
 )
 
+@androidx.annotation.RequiresApi(23)
 internal fun AudioDeviceInfo.digitalAudioOutput() = type in setOf(
     AudioDeviceInfo.TYPE_HDMI, AudioDeviceInfo.TYPE_HDMI_ARC,
     AudioDeviceInfo.TYPE_HDMI_EARC, AudioDeviceInfo.TYPE_LINE_DIGITAL
@@ -128,7 +129,7 @@ internal fun describeAudioOutput(audioManager: AudioManager): String {
 }
 
 internal fun AudioManager.hasEncodedAudioOutput(): Boolean =
-    mediaAudioOutputs().any { device ->
+    android.os.Build.VERSION.SDK_INT >= 23 && mediaAudioOutputs().any { device ->
         device.digitalAudioOutput() && device.encodings.any(encodedAudioNames::containsKey)
     }
 

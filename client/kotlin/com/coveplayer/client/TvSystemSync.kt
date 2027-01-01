@@ -17,6 +17,7 @@ internal object TvSystemSync {
     private val programs = Uri.parse("content://android.media.tv/preview_program")
     private val watch = Uri.parse("content://android.media.tv/watch_next_program")
 
+    @androidx.annotation.ChecksSdkIntAtLeast(api = 26, lambda = 1)
     private fun serial(context: Context, action: (Context) -> Unit) {
         if (android.os.Build.VERSION.SDK_INT < 26) return
         val app = context.applicationContext
@@ -37,7 +38,7 @@ internal object TvSystemSync {
         if (!ready(app) || !active(app, account)) return@serial
         val channel = channel(app, account)
         val recommended = videos.distinctBy { it.id }.take(30)
-        val rows = rows(app, programs, arrayOf("content_id"), channel)
+        val rows = rows(app, TvContract.buildPreviewProgramsUriForChannel(channel), arrayOf("content_id"))
         val owned = rows.groupBy { it.values[0] }
         for ((index, video) in recommended.withIndex()) {
             if (!active(app, account)) return@serial
@@ -115,9 +116,8 @@ internal object TvSystemSync {
 
     private data class Row(val id: Long, val values: List<String?>)
 
-    private fun rows(app: Context, uri: Uri, columns: Array<String>, channel: Long? = null): List<Row> {
-        val target = if (channel == null) uri else TvContract.buildPreviewProgramsUriForChannel(channel)
-        return app.contentResolver.query(target, arrayOf("_id", *columns), null, null, null)?.use { cursor ->
+    private fun rows(app: Context, uri: Uri, columns: Array<String>): List<Row> {
+        return app.contentResolver.query(uri, arrayOf("_id", *columns), null, null, null)?.use { cursor ->
             buildList {
                 while (cursor.moveToNext()) add(Row(cursor.getLong(0), columns.indices.map { cursor.getString(it + 1) }))
             }
@@ -147,6 +147,7 @@ internal object TvSystemSync {
         }
     }
 
+    @androidx.annotation.RequiresApi(26)
     private fun channel(app: Context, account: Account): Long {
         val owner = account.deviceId
         rows(app, channels, arrayOf("internal_provider_id", "type", "package_name")).firstOrNull {

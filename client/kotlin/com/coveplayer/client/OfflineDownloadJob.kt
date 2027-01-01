@@ -108,14 +108,12 @@ class OfflineDownloadJob : JobService() {
             val jobs = scheduler(context)
             val existing = if (Build.VERSION.SDK_INT >= 24) jobs.getPendingJob(jobId)
                 else jobs.allPendingJobs.firstOrNull { it.id == jobId }
-            if (existing?.extras?.getString("downloadId") == id &&
-                existing.extras.getBoolean("unmetered") == unmetered) true else {
+            val networkType = if (unmetered) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY
+            // API 21 的 PersistableBundle 不支持布尔值，直接比对任务实际网络约束。
+            if (existing?.extras?.getString("downloadId") == id && existing.networkType == networkType) true else {
                 val job = JobInfo.Builder(jobId, ComponentName(context, OfflineDownloadJob::class.java))
-                    .setExtras(PersistableBundle().apply {
-                        putString("downloadId", id)
-                        putBoolean("unmetered", unmetered)
-                    })
-                    .setRequiredNetworkType(if (unmetered) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+                    .setExtras(PersistableBundle().apply { putString("downloadId", id) })
+                    .setRequiredNetworkType(networkType)
                     .setPersisted(true)
                     .setBackoffCriteria(30_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL)
                     .setMinimumLatency(15_000L)

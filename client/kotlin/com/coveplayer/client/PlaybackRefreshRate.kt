@@ -162,6 +162,7 @@ internal class PlaybackRefreshRate(
 
     private fun multiple(refreshRate: Float) = (refreshRate / frameRate).roundToInt().coerceAtLeast(1)
     private fun error(refreshRate: Float) = abs(refreshRate / multiple(refreshRate) - frameRate)
+    @androidx.annotation.RequiresApi(23)
     private fun sameResolution(a: Display.Mode, b: Display.Mode) =
         a.physicalWidth == b.physicalWidth && a.physicalHeight == b.physicalHeight
 
@@ -184,6 +185,7 @@ internal class PlaybackRefreshRate(
     }
 
     private fun hz(rate: Float) = String.format(Locale.ROOT, "%.3f", rate)
+    @androidx.annotation.RequiresApi(23)
     private fun modeLabel(mode: Display.Mode) =
         "${mode.physicalWidth}×${mode.physicalHeight} ${hz(mode.refreshRate)} Hz"
 

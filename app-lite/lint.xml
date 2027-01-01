@@ -1,0 +1,6 @@
+<lint>
+    <!-- Lite 仅用 Picasso 加载 ImageView，Debug 和 Release 的 R8 均移除了此通知入口。 -->
+    <issue id="NotificationPermission">
+        <ignore regexp="usage from com[.]squareup[.]picasso[.]RemoteViewsAction[.]NotificationAction[)]" />
+    </issue>
+</lint>
