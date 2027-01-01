@@ -27,12 +27,16 @@ internal class McpServer(port: Int, private val token: String, val protocol: Mcp
                 try {
                     workers.execute {
                         try {
-                            client.use { socket ->
-                                try { serve(socket) } catch (_: Exception) { runCatching { reply(socket, 400) } }
-                            }
-                        } finally { clients.remove(client) }
+                            try { serve(client) } catch (_: Exception) { runCatching { reply(client, 400) } }
+                        } finally {
+                            runCatching { client.close() }
+                            clients.remove(client)
+                        }
                     }
-                } catch (_: Exception) { clients.remove(client); client.close() }
+                } catch (_: Exception) {
+                    clients.remove(client)
+                    runCatching { client.close() }
+                }
             }
         }, "CoveMcp").start()
     }

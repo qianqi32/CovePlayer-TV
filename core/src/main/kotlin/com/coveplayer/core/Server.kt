@@ -179,17 +179,10 @@ class Server(address: String, private val deviceId: String, private val transpor
         val result = try {
             withEmbyRoute(action = ::authenticate)
         } catch (error: ServerError) {
-            if (error.status == 401) throw ServerError("用户名或密码错误（HTTP 401），请检查后重试", status = 401)
+            if (error.status == 401) throw ServerError("用户名或密码错误 · ${error.message}", status = 401)
             if (jellyfinHint && base.endsWith("/emby", true) && error.routeFailure) {
                 val stripped = base.dropLast(5).trimEnd('/')
-                try {
-                    val response = authenticate(stripped)
-                    base = stripped
-                    response
-                } catch (retryError: ServerError) {
-                    if (retryError.status == 401) throw ServerError("用户名或密码错误（HTTP 401），请检查后重试", status = 401)
-                    throw retryError
-                }
+                authenticate(stripped).also { base = stripped }
             } else throw error
         }
         val user = result.getJSONObject("User")

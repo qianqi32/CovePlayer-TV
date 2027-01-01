@@ -10,7 +10,7 @@ import com.coveplayer.core.Server
 import com.coveplayer.core.ServerError
 import com.coveplayer.core.Transport
 import java.io.IOException
-import java.io.InterruptedIOException
+import java.net.Inet4Address
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -19,7 +19,7 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLException
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
@@ -88,8 +88,14 @@ internal const val TV_USER_AGENT = "CovePlayer-TV/0.1.0"
 
 @Volatile internal var lanHttpEnabled = false
 
+internal fun ipv4First(addresses: List<InetAddress>) = addresses.sortedBy { it !is Inet4Address }
+
 @Suppress("DEPRECATION_ERROR")
 internal val http = OkHttpClient.Builder()
+    .dns(object : Dns {
+        override fun lookup(hostname: String) = ipv4First(Dns.SYSTEM.lookup(hostname))
+    })
+    .apply { if (android.os.Build.VERSION.SDK_INT in 16..20) enableLegacyTls() }
     .proxySelector(AppProxy.Selector())
     .proxyAuthenticator { route, response ->
         val auth = route?.let { NodeSubscription.authorization(it.proxy()) }
@@ -107,8 +113,9 @@ internal val http = OkHttpClient.Builder()
         val response = chain.proceed(chain.request())
         if (response.code() == 429) {
             val retryAfter = response.header("Retry-After")
-            response.close()
-            throw RequestCooldown.limit(target, retryAfter)
+            val trace = chain.request().tag(RequestTrace::class.java)
+            val reason = response.use { trace?.let { response.serverReason(it.secrets) }.orEmpty() }
+            throw RequestCooldown.limit(target, retryAfter, reason)
         }
         if (response.isSuccessful) RequestCooldown.success(target)
         response
@@ -120,10 +127,11 @@ internal val http = OkHttpClient.Builder()
     }.build()
 
 private val api = http.newBuilder()
-    .connectTimeout(15, TimeUnit.SECONDS)
+    .eventListenerFactory { it.request().tag(RequestTrace::class.java) ?: okhttp3.EventListener.NONE }
+    .connectTimeout(8, TimeUnit.SECONDS)
     .readTimeout(15, TimeUnit.SECONDS)
     .writeTimeout(15, TimeUnit.SECONDS)
-    .callTimeout(15, TimeUnit.SECONDS)
+    .callTimeout(28, TimeUnit.SECONDS)
     .build()
 
 internal val transport = serverTransport { it.execute() }
@@ -132,7 +140,7 @@ internal val mcpProbeTransport by lazy {
 }
 
 @Suppress("DEPRECATION_ERROR")
-private fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call) -> okhttp3.Response): Transport {
+internal fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call) -> okhttp3.Response): Transport {
     return Transport { url, headers, body, delete ->
         val request = Request.Builder().url(url)
         headers.forEach { (key, value) -> request.header(key, value) }
@@ -143,26 +151,30 @@ private fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call) 
             @Suppress("DEPRECATION")
             request.post(RequestBody.create(null, body.toString()))
         }
-        val result = try {
-            execute(client.newCall(request.build()))
+        val trace = RequestTrace(listOfNotNull(headers["X-Emby-Token"], body?.optString("Pw"), body?.optString("pw")))
+        request.tag(RequestTrace::class.java, trace)
+        try {
+            execute(client.newCall(request.build())).use { response ->
+                val code = response.code()
+                val html = response.header("Content-Type").orEmpty().contains("html", true)
+                if (code !in 200..299) {
+                    throw ServerError(serverHttpErrorMessage(code, response.serverReason(trace.secrets)), code,
+                        html = html && code < 500)
+                }
+                val content = if (html) "" else response.body()?.string().orEmpty()
+                if (html || content.trimStart().startsWith('<')) {
+                    throw ServerError("服务器返回网页，请检查媒体服务地址", html = true)
+                }
+                when {
+                    content.isBlank() -> JSONObject()
+                    content.trimStart().startsWith('[') -> JSONObject().put("Items", org.json.JSONArray(content))
+                    else -> JSONObject(content)
+                }
+            }
         } catch (error: RateLimited) {
             throw ServerError(error.message!!, 429)
-        }
-        result.use { response ->
-            when (response.code()) {
-                401, 403 -> throw ServerError("认证失败（HTTP ${response.code()}），请检查账号和访问权限", response.code())
-                !in 200..299 -> throw ServerError("服务器请求失败（HTTP ${response.code()}）", response.code())
-            }
-            val content = response.body()?.string().orEmpty()
-            if (response.header("Content-Type").orEmpty().contains("text/html", true) ||
-                content.trimStart().startsWith('<')) {
-                throw ServerError("服务器返回网页，请检查媒体服务地址", html = true)
-            }
-            when {
-                content.isBlank() -> JSONObject()
-                content.trimStart().startsWith('[') -> JSONObject().put("Items", org.json.JSONArray(content))
-                else -> JSONObject(content)
-            }
+        } catch (error: IOException) {
+            throw StageFailure(networkMessage(error, trace.phase, trace.channel), error)
         }
     }
 }
@@ -177,8 +189,6 @@ private class StageFailure(message: String, cause: IOException) : IOException(me
 
 internal fun <T> atStage(stage: String, action: () -> T): T = try {
     action()
-} catch (error: InterruptedIOException) {
-    throw StageFailure("${stage}超时，请重试", error)
 } catch (error: ServerError) {
     throw ServerError("$stage · ${error.message}", error.status, error.html)
 } catch (error: IOException) {
@@ -232,7 +242,7 @@ fun connect(address: String, name: String, password: String,
             deviceId: String = java.util.UUID.randomUUID().toString(), jellyfin: Boolean = false): Server {
     if (name.isBlank()) throw ServerError("请输入用户名")
     val server = Server(address, deviceId, transport) { lanHttpEnabled }
-    atStage("登录") { server.signIn(name, password, jellyfin) }
+    atStage("登录认证") { server.signIn(name, password, jellyfin) }
     return server
 }
 
@@ -261,10 +271,8 @@ internal fun HttpsOrigin.resourceClient(headers: Map<String, String>, playback: 
 fun failureMessage(error: Throwable): String = when (error) {
     is ServerError -> error.message!!
     is java.security.GeneralSecurityException -> "账号密钥不可用，请重新登录"
-    is SSLException -> "HTTPS 连接失败，请检查证书、系统时间和 TLS 支持"
     is StageFailure, is RateLimited -> error.message!!
-    is InterruptedIOException -> "连接超时，请重试"
-    is IOException -> "网络请求失败，请检查服务器地址和连接"
+    is IOException -> networkMessage(error)
     is JSONException -> "服务器响应格式异常，请检查 Emby 或 Jellyfin 地址"
     is URISyntaxException, is IllegalArgumentException -> "地址无效，请填写完整地址和端口"
     else -> "操作失败（${error.javaClass.simpleName}）"

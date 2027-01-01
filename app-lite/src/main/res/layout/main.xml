@@ -37,7 +37,7 @@
                 <Button android:id="@+id/local" style="@style/TvButton" android:text="本地与网络" android:textSize="13sp"
                     android:layout_width="0dp" android:layout_weight="1" android:layout_height="36dp" android:layout_marginTop="4dp"
                     android:layout_marginLeft="0dp" android:paddingLeft="3dp" android:paddingRight="3dp" />
-                <Button android:id="@+id/discover" style="@style/TvButton" android:text="TMDB 发现" android:textSize="13sp"
+                <Button android:id="@+id/discover" style="@style/TvButton" android:text="MCP 控制" android:textSize="13sp"
                     android:layout_width="0dp" android:layout_weight="1" android:layout_height="36dp" android:layout_marginTop="4dp"
                     android:layout_marginLeft="6dp" android:paddingLeft="3dp" android:paddingRight="3dp" />
             </LinearLayout>
@@ -71,8 +71,8 @@
             <EditText android:id="@+id/alias" style="@style/TvInput" android:layout_height="36dp" android:layout_marginTop="0dp"
                 android:hint="默认使用服务器名称" android:inputType="textNoSuggestions" android:paddingTop="2dp" android:paddingBottom="2dp"
                 android:saveEnabled="false" android:nextFocusDown="@+id/submit" />
-            <TextView android:id="@+id/loginMessage" android:layout_width="match_parent" android:layout_height="32dp"
-                android:gravity="center_vertical" android:textSize="12sp" android:maxLines="2" android:ellipsize="end" />
+            <TextView android:id="@+id/loginMessage" android:layout_width="match_parent" android:layout_height="48dp"
+                android:gravity="center_vertical" android:textSize="12sp" android:maxLines="3" android:ellipsize="end" />
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
                 <Button android:id="@+id/submit" style="@style/TvPrimaryButton" android:text="连接并登录" android:textSize="13sp"
                     android:layout_width="0dp" android:layout_weight="1" android:layout_height="36dp" android:layout_marginTop="4dp"

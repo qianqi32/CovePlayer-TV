@@ -104,12 +104,15 @@ class McpProtocolTest {
         val service = McpServer(0, token, protocol)
         fun request(method: String, body: String = "", auth: Boolean = true, origin: String = "http://localhost",
                     length: Int = body.length, extra: String = ""): String {
-            return Socket("127.0.0.1", service.port).use { socket ->
+            val socket = Socket("127.0.0.1", service.port)
+            return try {
                 socket.soTimeout = 5000
                 val authHeader = if (auth) "Authorization: Bearer $token\r\n" else ""
                 socket.getOutputStream().write(("$method HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: $origin\r\n" +
                     authHeader + extra + "Content-Length: $length\r\n\r\n$body").toByteArray())
                 socket.getInputStream().bufferedReader().readText()
+            } finally {
+                socket.close()
             }
         }
         try {

@@ -95,7 +95,7 @@ internal fun Login(browser: Browser, adding: Boolean, status: String) {
                 }
                 if (!adding) Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     TvButton("本地与网络", variant = TvButtonVariant.Ghost) { browser.localMedia() }
-                    TvButton("TMDB 发现", variant = TvButtonVariant.Ghost) { browser.tmdbDiscovery() }
+                    TvButton("MCP 控制", variant = TvButtonVariant.Ghost) { browser.openMcp() }
                 }
             }
             Column(Modifier.weight(1f).fillMaxHeight().then(card), verticalArrangement = Arrangement.SpaceBetween) {
@@ -110,7 +110,7 @@ internal fun Login(browser: Browser, adding: Boolean, status: String) {
                 Field("无密码可留空", password, KeyboardType.Password) { password = it; editForm() }
                 Text("名称（可选）", color = TvColors.TextSecondary, fontSize = 13.sp)
                 Field("默认使用服务器名称", alias, KeyboardType.Text, Modifier.focusProperties { down = submit }) { alias = it.take(80); editForm() }
-                Text(if (edited) "" else status, Modifier.fillMaxWidth().height(34.dp), maxLines = 2, fontSize = 12.sp,
+                Text(if (edited) "" else status, Modifier.fillMaxWidth().height(48.dp), maxLines = 3, fontSize = 12.sp,
                     color = if (status.startsWith("✓") || status.startsWith("正在")) TvColors.Text else TvColors.Danger)
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     TvButton("连接并登录", Modifier.focusRequester(submit).weight(1f), variant = TvButtonVariant.Primary) {

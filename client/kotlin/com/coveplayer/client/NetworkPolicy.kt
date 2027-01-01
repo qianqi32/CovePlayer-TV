@@ -60,7 +60,7 @@ internal object AppProxy {
     }
 
     class Selector(private val owner: URI? = null, private val playback: Boolean = false) : ProxySelector() {
-        private val system = getDefault()
+        private val system get() = ProxySelector.getDefault()?.takeUnless { it === this }
         override fun select(uri: URI): List<Proxy> {
             val route = AppProxy.select(uri, owner, playback)
             return if (route != null) listOf(route) else system?.select(uri) ?: listOf(Proxy.NO_PROXY)
@@ -81,7 +81,8 @@ private fun originKey(uri: URI): String {
     return "${uri.scheme.lowercase(Locale.ROOT)}://${host.lowercase(Locale.ROOT)}:$port"
 }
 
-internal class RateLimited(seconds: Long) : java.net.ProtocolException("服务器请求过于频繁（HTTP 429），请在 $seconds 秒后重试")
+internal class RateLimited(seconds: Long, reason: String = "") : java.net.ProtocolException(
+    serverHttpErrorMessage(429, reason) + "，请在 $seconds 秒后重试")
 
 // 只存来源和单调时钟截止时间，不保存路径、查询参数或认证信息。
 internal object RequestCooldown {
@@ -96,7 +97,8 @@ internal object RequestCooldown {
         if (remaining > 0) throw RateLimited((remaining + 999) / 1000)
     }
 
-    @Synchronized fun limit(uri: URI, retryAfter: String?): RateLimited {
+    @JvmOverloads
+    @Synchronized fun limit(uri: URI, retryAfter: String?, reason: String = ""): RateLimited {
         val now = SystemClock.elapsedRealtime()
         val key = originKey(uri)
         limits.entries.iterator().run { while (hasNext()) if (next().value.until < now - 120_000) remove() }
@@ -118,7 +120,7 @@ internal object RequestCooldown {
         }
         val until = maxOf(previous?.until ?: 0L, now + (seconds ?: delay).coerceIn(1, 86400) * 1000)
         limits[key] = Limit(until, delay)
-        return RateLimited((until - now + 999) / 1000)
+        return RateLimited((until - now + 999) / 1000, reason)
     }
 
     @Synchronized fun success(uri: URI) {

@@ -277,6 +277,7 @@ class Browser(
         McpBridge(activity, accounts, { remotePlayback }, ::mcpPlay)
     }
     private val mcp by lazy { McpSettings(activity, mcpBridge) }
+    internal fun openMcp() = mcp.show()
 
     private fun mcpPlay(owner: String, id: String, at: Long?) {
         val active = mcpBridge.openLibraryId { library?.server?.account?.deviceId }
@@ -669,19 +670,22 @@ class Browser(
 
     fun login(address: String, name: String, password: String, alias: String = "") {
         if (loading != null && formVisible) return
-        readMedia("正在登录…", {
+        readMedia("正在登录认证…", {
             if (alias.trim().length > 80 || alias.any { it.isISOControl() }) throw ServerError("名称限 80 个字符")
-            val candidate = accounts.authenticate(address, name, password)
-            saved(candidate.deviceId, candidate)
-        }) { next ->
-            // 只有页面仍在且首页加载成功后才替换之前的登录身份。
-            try {
-                accounts.select(next.server.account, alias = alias)
-            } catch (error: Exception) {
-                next.cache.close()
-                return@readMedia render(library, failureMessage(error))
+            accounts.authenticate(address, name, password)
+        }) { candidate ->
+            readMedia("正在加载首页…", {
+                atStage("加载首页") { saved(candidate.deviceId, candidate) }
+            }) home@{ next ->
+                // 只有页面仍在且首页加载成功后才替换之前的登录身份。
+                try {
+                    accounts.select(next.server.account, alias = alias)
+                } catch (error: Exception) {
+                    next.cache.close()
+                    return@home render(library, failureMessage(error))
+                }
+                switch(next)
             }
-            switch(next)
         }
     }
 

@@ -115,7 +115,7 @@ class MainActivity : Activity(), LocalPosterPresenter {
         findViewById<View>(R.id.findServers).setOnClickListener { browser.findServers() }
         findViewById<View>(R.id.restoreServers).setOnClickListener { browser.restoreServers() }
         findViewById<View>(R.id.local).setOnClickListener { browser.localMedia() }
-        findViewById<View>(R.id.discover).setOnClickListener { browser.tmdbDiscovery() }
+        findViewById<View>(R.id.discover).setOnClickListener { browser.openMcp() }
         findViewById<View>(R.id.scan).setOnClickListener { form.refresh() }
         network.setOnClickListener { form.refresh(next = true) }
         findViewById<View>(R.id.account).setOnClickListener { browser.chooseAccount() }

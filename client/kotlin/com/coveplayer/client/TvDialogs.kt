@@ -333,6 +333,7 @@ internal object TvDialogs {
         }
         dialog.setOnCancelListener { onCancel?.invoke() }
         dialog.setContentView(root)
+        if (qr != null) dialog.window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
         timer?.start()
 
