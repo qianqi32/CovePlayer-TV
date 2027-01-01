@@ -27,7 +27,20 @@ internal class LanSyncServer(private val store: LanSyncStore, port: Int = 18934)
             if (!(source.isLoopbackAddress || source is Inet4Address && source.isSiteLocalAddress)) return
             val input = BufferedInputStream(it.getInputStream())
             val request = readRequest(input) ?: return
-            if (request.first != "POST" || request.second != "/pair") { reply(it, 404, "{}"); return }
+            if (request.first != "POST") { reply(it, 404, "{}"); return }
+            if (request.second == "/sync") {
+                val body = JSONObject(String(request.third, Charsets.UTF_8))
+                val deviceId = body.optString("deviceId")
+                val nonce = decode(body.optString("nonce"))
+                val ciphertext = decode(body.optString("ciphertext"))
+                if (nonce.size != 12 || ciphertext.size < 16) { reply(it, 400, "{}"); return }
+                try {
+                    decrypt(deviceId, nonce, ciphertext)
+                    reply(it, 200, JSONObject().put("ok", true).put("deviceId", deviceId).put("appliedGroups", 0).toString())
+                } catch (_: Exception) { reply(it, 401, "{}") }
+                return
+            }
+            if (request.second != "/pair") { reply(it, 404, "{}"); return }
             val body = JSONObject(String(request.third, Charsets.UTF_8))
             val pairingId = body.optString("pairingId")
             val key = decode(body.optString("key"))
