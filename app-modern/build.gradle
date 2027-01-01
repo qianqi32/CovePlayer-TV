@@ -66,6 +66,7 @@ apply from: rootProject.file('gradle/services.gradle')
 
 dependencies {
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
     implementation project(':core')
     implementation 'com.google.android.gms:play-services-cast-framework:22.3.1'
     implementation 'androidx.appcompat:appcompat:1.6.1'

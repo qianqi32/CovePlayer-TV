@@ -42,6 +42,10 @@ internal class RemotePlayback(val state: () -> RemotePlaybackState, val play: ()
                               val episode: (Boolean) -> Boolean = { false },
                               val subtitle: (String, ByteArray) -> Unit = { _, _ -> },
                               val refreshSubtitleStyle: () -> Unit = {},
+                              val metadata: () -> org.json.JSONObject = { org.json.JSONObject() },
+                              val speed: (Float) -> Unit = { error("speed") },
+                              val disable: (String) -> Unit = { error("track") },
+                              val danmaku: (Boolean) -> Unit = { error("danmaku") },
                               val refreshQueue: (List<String>) -> Unit = {}) {
     val id = java.util.UUID.randomUUID().toString()
 }
@@ -751,6 +755,9 @@ internal fun Activity.showPlayer(
             "audio" -> trackChoices("音轨", true) + if (remoteServerTrack == null) emptyList() else selected?.audio.orEmpty().map { track ->
                 "服务器 · ${track.label}" to { replaceWith { at -> remoteServerTrack(C.TRACK_TYPE_AUDIO, track.index, at) } }
             }
+            "secondarySubtitle" -> trackChoices("字幕", true, second).filter {
+                it.first.contains("服务器外挂 ·") || it.first.contains("同目录 ·")
+            }
             "subtitle" -> trackChoices("字幕", true) + if (remoteServerTrack == null) emptyList() else
                 selected?.subtitles.orEmpty().filterNot { track -> stream.externalSubtitles.any { it.index == track.index } }.map { track ->
                     "服务器 · ${track.label}" to { replaceWith { at -> remoteServerTrack(C.TRACK_TYPE_TEXT, track.index, at) } }
@@ -765,6 +772,26 @@ internal fun Activity.showPlayer(
         }
     },
         subtitle = { name, bytes -> timeline.load(tag = "phone-$name") { bytes.inputStream() } },
+        speed = player::setTempSpeed,
+        disable = { kind ->
+            if (kind == "secondarySubtitle") { second.clear(); player.active.secondary(-1) }
+            else { timeline.clear(); player.select(C.TRACK_TYPE_TEXT, -1) }
+        },
+        danmaku = { enabled ->
+            if (prefs.getBoolean("dmEnabled", false) != enabled) checkNotNull(danmaku.toggleOption()).second()
+        },
+        metadata = {
+            val source = video.sources.firstOrNull { it.id == stream.sourceId }
+            org.json.JSONObject().put("speed", player.speed.toDouble()).put("engine", mcpText(player.active.name))
+                .put("owner", server?.account?.deviceId)
+                .put("itemId", video.id.takeIf { server != null && it.matches(Regex("[a-zA-Z0-9_-]+")) })
+                .put("episodeLabel", "S" + video.seasonNumber + "E" + video.episodeNumber)
+                .put("danmakuEnabled", prefs.getBoolean("dmEnabled", false))
+                .put("diagnostics", org.json.JSONObject().put("resolution", mcpText(source?.resolution.orEmpty()))
+                    .put("codec", mcpText(source?.codec.orEmpty())).put("hdr", mcpText(source?.range.orEmpty()))
+                    .put("decoder", mcpText(player.active.videoTags.joinToString(" ")))
+                    .put("bufferedSeconds", player.bufferedPosition / 1000.0))
+        },
         refreshSubtitleStyle = options::applySubtitleStyle, refreshQueue = controls.updateQueue))
     controls.reveal()
     return dialog

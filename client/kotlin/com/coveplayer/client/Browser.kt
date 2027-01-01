@@ -273,7 +273,29 @@ class Browser(
         }), input = input)
     }
 
+    private val mcpBridge by lazy {
+        McpBridge(activity, accounts, { remotePlayback }, ::mcpPlay)
+    }
+    private val mcp by lazy { McpSettings(activity, mcpBridge) }
+
+    private fun mcpPlay(owner: String, id: String, at: Long?) {
+        val active = mcpBridge.openLibraryId { library?.server?.account?.deviceId }
+        val target = if (active == owner) null else saved(owner)
+        mcpBridge.open {
+            check(visible && !busy && !accounts.hidden(owner))
+            remotePlayback?.stop?.invoke()
+            if (target != null) {
+                accounts.select(target.server.account)
+                switch(target)
+            }
+            val current = checkNotNull(library)
+            check(current.server.account.deviceId == owner)
+            episode(current, id, resumeAt = at)
+        }
+    }
+
     fun start() {
+        mcp.start()
         playbackHost.closeExternal()
         visible = true
         if (formVisible) serverForm.start()
@@ -289,6 +311,7 @@ class Browser(
     }
 
     fun stop(destroy: Boolean = false) {
+        if (destroy) mcp.stop()
         visible = false
         pendingTv = null
         openingTv = null
@@ -3862,7 +3885,7 @@ class Browser(
             toggle("显示应用接收速度", "hudNetwork"), toggle("时间和网速跟随控制栏", "hudFollow", true),
             toggle("显示弹幕热力图", "hudHeat", true), toggle("显示进度缩略图", "hudThumbnail", true),
             toggle("播放信息 OSD", "hudOsd"), controls.timeout()))
-        groups.add("遥控器" to listOf(controls.seekStep(true, ::prompt, ::information),
+        groups.add("遥控器" to listOf("MCP 远程控制（Agent）" to { mcp.show() }, controls.seekStep(true, ::prompt, ::information),
             controls.seekStep(false, ::prompt, ::information), controls.longPressSpeed(), toggle("返回键退出确认", "confirmExit", true)))
         groups.addAll(controls.groups())
         if ("MPV" in kernels) groups.add("MPV 高级设置" to listOf(

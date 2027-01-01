@@ -17,6 +17,9 @@ import javax.crypto.spec.SecretKeySpec
 
 // 对照原版 WebDavBackupService 的 V7 文件。
 internal object CovePreferences {
+    // 设备专属配置，不进入本地导出和 WebDAV 同步。
+    fun mcp(context: android.content.Context) = context.getSharedPreferences("cove-mcp", android.content.Context.MODE_PRIVATE)
+
     const val LOCAL = "coveplayer-local-configuration"
     const val ENCRYPTED = "coveplayer-encrypted-backup"
     private const val iterations = 600000
