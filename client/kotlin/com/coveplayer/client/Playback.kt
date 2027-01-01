@@ -41,7 +41,8 @@ internal class RemotePlayback(val state: () -> RemotePlaybackState, val play: ()
                               val choices: (String) -> List<Pair<String, () -> Unit>> = { emptyList() },
                               val episode: (Boolean) -> Boolean = { false },
                               val subtitle: (String, ByteArray) -> Unit = { _, _ -> },
-                              val refreshSubtitleStyle: () -> Unit = {}) {
+                              val refreshSubtitleStyle: () -> Unit = {},
+                              val refreshQueue: (List<String>) -> Unit = {}) {
     val id = java.util.UUID.randomUUID().toString()
 }
 
@@ -58,21 +59,55 @@ internal class PlaybackHost(
         private set
     var until = 0L
     var endOfEpisode = false
-    fun take(activity: Activity): Dialog {
+    private var onInterrupted: (() -> Unit)? = null
+    private val sleepDuringTransition = Runnable { interrupt() }
+
+    fun allowsNext(now: Long = android.os.SystemClock.elapsedRealtime()) =
+        !endOfEpisode && (until == 0L || now < until)
+
+    fun shouldHoldNext(automatic: Boolean) = automatic || until > 0L
+
+    fun expirePending(): Boolean {
+        if (pending == null || until == 0L || android.os.SystemClock.elapsedRealtime() < until) return false
+        interrupt()
+        return true
+    }
+
+    private fun interrupt() {
+        if (pending == null) return
+        val restore = onInterrupted
+        cancel()
+        restore?.invoke()
+    }
+
+    private fun detachPending(): Dialog? {
         val previous = pending
+        previous?.window?.decorView?.removeCallbacks(sleepDuringTransition)
+        onInterrupted = null
         pending = null
+        return previous
+    }
+
+    fun take(activity: Activity): Dialog {
+        val previous = detachPending()
         previous?.setOnCancelListener(null)
         previous?.setOnKeyListener(null)
         return previous?.takeIf { it.isShowing } ?: Dialog(activity, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
     }
-    fun hold(dialog: Dialog) {
+    fun hold(dialog: Dialog, restore: (() -> Unit)?) {
         pending = dialog
+        onInterrupted = restore
+        // 释放内核、等待倒计时和打开下一项期间沿用原截止时间。
+        if (until > 0L) {
+            val delay = (until - android.os.SystemClock.elapsedRealtime()).coerceAtLeast(0L)
+            dialog.window?.decorView?.postDelayed(sleepDuringTransition, delay)
+        }
         dialog.setOnDismissListener(null)
         dialog.setCancelable(true)
-        dialog.setOnCancelListener { if (pending === dialog) cancel() }
+        dialog.setOnCancelListener { if (pending === dialog) interrupt() }
         dialog.setOnKeyListener { _, key, event ->
             if (key != android.view.KeyEvent.KEYCODE_BACK) false else {
-                if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled && pending === dialog) cancel()
+                if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled && pending === dialog) interrupt()
                 true
             }
         }
@@ -83,8 +118,7 @@ internal class PlaybackHost(
     }
     fun releaseWindow(dialog: Dialog) { onDetach(dialog) }
     fun cancel() {
-        val held = pending
-        pending = null
+        val held = detachPending()
         if (held != null) {
             onDetach(held)
             held.dismiss()
@@ -105,7 +139,7 @@ internal fun Activity.showPlayer(
     prompt: (String, Boolean, (String) -> Unit) -> Unit,
     onClose: (Boolean, PlaybackFailure?, Long) -> Unit,
     stopped: ((Video) -> Unit)? = null,
-    hasQueue: Boolean = false,
+    queueKeys: List<String> = emptyList(),
     neighbors: (((Boolean, Boolean) -> Unit) -> java.util.concurrent.Future<*>?)? = null,
     smb: SmbMedia? = null,
     settings: android.content.SharedPreferences = prefs,
@@ -114,7 +148,8 @@ internal fun Activity.showPlayer(
     remoteOrigin: com.coveplayer.core.HttpsOrigin? = null,
     remoteControl: (RemotePlayback?) -> Unit = {},
     host: PlaybackHost = PlaybackHost(),
-    holdForNext: Boolean = false,
+    hasNextCandidate: Boolean = false,
+    onTransitionCancelled: (() -> Unit)? = null,
     ownsDialog: (Dialog) -> Boolean = { true },
     remoteVersion: ((String, Long) -> Unit)? = null,
     remoteServerTrack: ((Int, Int, Long) -> Unit)? = null,
@@ -340,7 +375,12 @@ internal fun Activity.showPlayer(
     root.addView(view)
     val danmaku = DanmakuView(dialog.context, player, video, prefs, choices, prompt, information)
     if (registerXml == null) danmaku.localFiles(emptyList())
-    else registerXml { if (!released) danmaku.localFiles(it) }
+    else registerXml { files ->
+        if (released) return@registerXml
+        danmaku.localFiles(files)
+        val count = sidecarSubtitles().size
+        if (count > 0) Toast.makeText(app, "发现 $count 条同目录字幕，可在「字幕」中切换", Toast.LENGTH_SHORT).show()
+    }
     root.addView(danmaku)
     root.addView(timeline.overlay)
     root.addView(second.overlay, FrameLayout.LayoutParams(-1, -1, android.view.Gravity.TOP))
@@ -565,9 +605,10 @@ internal fun Activity.showPlayer(
             if (!skippedCredits) sampleProgress()
             progress.end(skippedCredits)
         }
-        if (progress.ended && holdForNext && !host.endOfEpisode) finishSession() else dialog.dismiss()
+        finishSession()
     }
-    controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, hasQueue, ::openPanel, ::finishEnded)
+    controls = attachControls(dialog, root, view, player, video, stream, server, danmaku, remoteEpisode != null, ::openPanel, ::finishEnded)
+    controls.updateQueue(queueKeys)
     val neighborRead = neighbors?.invoke { before, after ->
         if (!released) controls.adjacent(before, after)
     }
@@ -605,8 +646,9 @@ internal fun Activity.showPlayer(
         released = true
         handler.removeCallbacks(sleep)
         TvDiagnostics.record("停止 · 起播=$started 完播=${progress.ended} 异常=${failure != null}")
-        val advance = progress.ended && !host.endOfEpisode
-        val retain = dialog.isShowing && (replacement != null || (advance && holdForNext))
+        val advance = progress.ended && host.allowsNext()
+        val holdNext = advance && hasNextCandidate && host.shouldHoldNext(settings.getBoolean("next", true))
+        val retain = dialog.isShowing && (replacement != null || holdNext)
         remoteControl(null)
         nextPrefetch?.cancel(true)
         neighborRead?.cancel(true)
@@ -620,11 +662,14 @@ internal fun Activity.showPlayer(
         controls.release()
         val position = if (started) player.currentPosition else stream.positionMs
         mediaSession?.run { isActive = false; release() }
-        if (retain) host.hold(dialog) else host.cancel()
+        if (retain) host.hold(dialog, onTransitionCancelled) else {
+            host.cancel()
+            if (dialog.isShowing) dialog.dismiss()
+        }
         sourceLease?.close()
         prefetch?.close()
         player.release {
-            if (!isFinishing && !isDestroyed && ownsDialog(dialog)) {
+            if (!isFinishing && !isDestroyed && ownsDialog(dialog) && !host.expirePending()) {
                 if (replacement != null) {
                     host.releaseWindow(dialog)
                     replacement.invoke()
@@ -720,7 +765,7 @@ internal fun Activity.showPlayer(
         }
     },
         subtitle = { name, bytes -> timeline.load(tag = "phone-$name") { bytes.inputStream() } },
-        refreshSubtitleStyle = options::applySubtitleStyle))
+        refreshSubtitleStyle = options::applySubtitleStyle, refreshQueue = controls.updateQueue))
     controls.reveal()
     return dialog
 }

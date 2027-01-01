@@ -375,6 +375,7 @@ internal object TvDialogs {
                 target.requestFocusFromTouch()
                 contentScroll.post {
                     if (dialog.isShowing && target.parent === contentBody) {
+                        if (!root.hasFocus()) target.requestFocusFromTouch()
                         val scrollTo = (target.top - (contentScroll.height - target.height) / 2).coerceAtLeast(0)
                         contentScroll.scrollTo(0, scrollTo)
                     }

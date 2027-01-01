@@ -138,6 +138,7 @@ class Browser(
     private var visible = false
     private var transitionJob: java.util.concurrent.Future<*>? = null
     private val playbackHost = PlaybackHost(onAbort = {
+        menu?.dismiss()
         cancelNavigation()
         transitionJob?.let {
             it.cancel(true)
@@ -340,7 +341,7 @@ class Browser(
                     (result.getOrNull() as? Library)?.cache?.close()
                     return@runOnUiThread
                 }
-                if (held != null && playbackHost.pending !== held) {
+                if (held != null && (playbackHost.pending !== held || playbackHost.expirePending())) {
                     (result.getOrNull() as? Library)?.cache?.close()
                     return@runOnUiThread
                 }
@@ -405,7 +406,7 @@ class Browser(
             val version = current?.cache?.revision
             val result = runCatching(read)
             activity.runOnUiThread {
-                if (owner != navigationId || library !== current || activity.isDestroyed || activity.isFinishing) {
+                if (owner != navigationId || library !== current || activity.isDestroyed || activity.isFinishing || playbackHost.expirePending()) {
                     (result.getOrNull() as? Library)?.takeIf { it.cache !== current?.cache }?.cache?.close()
                     return@runOnUiThread
                 }
@@ -1395,10 +1396,12 @@ class Browser(
         val stream = com.coveplayer.core.Stream(item.url, headers, hls, id, "", "", "DLNA", 0, null, null)
         val video = Video(id, item.title, "", false, false, 0, emptyList(), "", "", null, null, null, 0L, false)
         menu?.dismiss()
+        playbackHost.abortPending()
         player?.dismiss()
         // 等待旧播放器的关闭回调完成后，才替换当前播放窗口。
         activity.window.decorView.post {
             if (!visible || !castController.isPreparing(item)) return@post
+            menu?.dismiss()
             try {
                 player = activity.showPlayer(null, stream, video, local.prefs, ::choices, ::information, ::pickSubtitle, ::prompt,
                     settings = prefs, remoteOrigin = origin, remoteControl = { control ->
@@ -2243,7 +2246,7 @@ class Browser(
         })
         options.add("添加 WebDAV" to { addRemote("WebDAV") })
         if (android.os.Build.VERSION.SDK_INT >= 21) options.add("添加目录" to { pickVideo(true) })
-        options.add("播放队列" to { localQueue { playLocal(it, true) } })
+        options.add("播放队列" to { localQueue() })
         val history = local.list("history")
         if (history.isNotEmpty()) options.add("最近播放" to { localList("最近播放", history) })
         for (folder in local.list("folders")) options.add("目录 · ${folder.name}" to { openDirectory(folder) })
@@ -2316,7 +2319,7 @@ class Browser(
             val videos = entries.filterNot { it.folder || it.iso }
             if (videos.isNotEmpty()) options.add("本目录视频加入队列" to {
                 local.save("queue", local.list("queue") + videos)
-                localQueue { playLocal(it, true) }
+                localQueue()
             })
             if (parent == null) {
                 if (folder.source.isNotEmpty()) options.add("编辑连接" to { editFolder(folder) })
@@ -2327,12 +2330,6 @@ class Browser(
         val path = if (folder != null && parent != null) folder.uri.lastPathSegment?.takeIf { folder.source.isEmpty() }
             ?: folder.uri.path else null
         panel("${path ?: title}   ·   $count", options, back = parent ?: ::localMedia, focusIndex = selected)
-    }
-
-    private fun queueNeighbors(keys: List<String>, current: String): ((Boolean, Boolean) -> Unit) -> java.util.concurrent.Future<*>? = { update ->
-        val index = keys.indexOf(current)
-        update(index > 0, index >= 0 && index < keys.lastIndex)
-        null
     }
 
     private fun strip(server: Server?, current: String, title: String, items: List<StripItem>,
@@ -2350,18 +2347,37 @@ class Browser(
         dialog.show()
     }
 
-    private fun localQueue(start: (LocalMedia.Entry) -> Unit) {
+    private fun localQueue(focusIndex: Int = 0, focusKey: String? = null,
+                           start: (LocalMedia.Entry) -> Unit = { playLocal(it, true) }) {
+        if (!visible || busy) return
+        cancelLoading()
         val entries = local.list("queue")
         if (entries.isEmpty()) return information("本地播放队列", "从最近播放或目录加入视频")
-        choices("本地播放队列", entries.map { entry -> entry.name to {
-            choices(entry.name, listOf("从这里播放" to { start(entry) }, "移到队首" to {
-                local.save("queue", listOf(entry) + entries)
-                localQueue(start)
-            }, "从队列移除" to {
-                local.save("queue", entries - entry)
-                localQueue(start)
-            }))
-        } })
+        val selected = focusKey?.let { key -> entries.indexOfFirst { it.key == key } } ?: -1
+        fun update(items: List<LocalMedia.Entry>, index: Int) {
+            local.save("queue", items)
+            remotePlayback?.refreshQueue?.invoke(local.list("queue").map { it.key })
+            // 列表和操作页都捕获了编辑前的快照，返回时不能再选中已删除的项目。
+            (menu as? PlayerMenu)?.dismiss()
+            localQueue(index, start = start)
+        }
+        panel("本地播放队列", entries.mapIndexed { index, entry -> entry.name to {
+            choices(entry.name, listOf("从这里播放" to { start(entry) },
+                "移到队首" to { update(listOf(entry) + entries, 0) },
+                "从队列移除" to { update(entries - entry, index) }))
+        } }, focusIndex = if (selected >= 0) selected else focusIndex)
+    }
+
+    private fun nextPrompt(title: String, onCancel: () -> Unit, play: () -> Unit) {
+        val held = playbackHost.pending
+        fun active() = visible && player == null && playbackHost.pending === held && !playbackHost.expirePending()
+        val next = { if (active()) play() }
+        val cancel = { if (active()) onCancel() }
+        if (autoNext) {
+            panel(title, listOf("立即播放" to next, "取消连播" to cancel), countdown = next, back = cancel)
+        } else {
+            panel("下一集 · $title", listOf("立即播放" to next, "返回" to cancel), back = cancel)
+        }
     }
 
     private fun resumePosition(raw: Long): Long {
@@ -2382,7 +2398,11 @@ class Browser(
                           folder: LocalMedia.Entry? = null, resumeBack: Boolean = true,
                           restore: (() -> Unit)? = null) {
         if (!visible) return
-        if (entry.iso) return openIso(entry, restore)
+        if (entry.iso) {
+            playbackHost.abortPending()
+            val back = if (queued && restore == null) ({ localQueue(focusKey = entry.key) }) else restore
+            return openIso(entry, back)
+        }
         val startAt = if (resumeBack && at > 0L) resumePosition(at) else at
         if (!privatePlayback) local.save("history", (listOf(entry) + local.list("history")).take(100))
         submit("正在打开视频…", {
@@ -2399,16 +2419,30 @@ class Browser(
         var receiveXml: ((List<Pair<String, () -> java.io.InputStream>>) -> Unit)? = null
         val activeDialog = arrayOfNulls<android.app.Dialog>(1)
         var nextAngle: (() -> Unit)? = null
+        val queue = local.list("queue")
+        val initialIndex = queue.indexOfFirst { it.key == entry.key }
+        fun returnToSource() {
+            if (!visible) return
+            if (restore != null) restore()
+            else if (queued) localQueue(initialIndex, entry.key)
+        }
+        fun adjacent(forward: Boolean): LocalMedia.Entry? {
+            val entries = local.list("queue")
+            val index = entries.indexOfFirst { it.key == entry.key }
+            if (index < 0) return null
+            return entries.getOrNull(index + if (forward) 1 else -1)
+        }
+        fun playQueued(next: LocalMedia.Entry) {
+            playLocal(next, true, folder = folder?.takeIf { next.key == entry.key }, restore = restore)
+        }
         val dialog = activity.showPlayer(null, stream, local.video(entry, stream.positionMs, title), local.prefs,
-            ::choices, ::information, ::pickSubtitle, ::prompt, smb = smb, settings = prefs, hasQueue = local.list("queue").isNotEmpty(),
-            neighbors = if (queued) queueNeighbors(local.list("queue").map { it.key }, entry.key) else null,
+            ::choices, ::information, ::pickSubtitle, ::prompt, smb = smb, settings = prefs, queueKeys = queue.map { it.key },
+            hasNextCandidate = queued, onTransitionCancelled = ::returnToSource,
             sidecarSubtitles = { sidecars.get() }, registerXml = { receiveXml = it }, remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it }, bluRay = title,
             remoteEpisode = if (queued) ({ forward, replace ->
-                val entries = local.list("queue")
-                val index = entries.indexOfFirst { it.key == entry.key }
-                val next = if (index < 0) null else entries.getOrNull(index + if (forward) 1 else -1)
+                val next = adjacent(forward)
                 if (next == null) false else {
-                    replace { playLocal(next, true, folder = folder, restore = restore) }
+                    replace { playQueued(next) }
                     true
                 }
             }) else null,
@@ -2426,21 +2460,21 @@ class Browser(
                 if (visible && error != null) choices(error.hint, listOf("重试" to { playLocal(entry, queued, position, folder, resumeBack = false, restore = restore) },
                     "重新选择文件" to { pickVideo(false) }))
                 else if (visible && ended && queued) {
-                    val entries = local.list("queue")
-                    val index = entries.indexOfFirst { it.key == entry.key }
-                    if (index >= 0) entries.getOrNull(index + 1)?.let { next ->
-                        val play = { playLocal(next, true) }
-                        panel(next.name, listOf("立即播放" to play, "取消连播" to {}), countdown = play)
+                    val next = adjacent(true)
+                    val cancel = {
+                        playbackHost.abortPending()
+                        returnToSource()
                     }
-                } else if (visible) restore?.invoke()
+                    if (next == null) cancel() else nextPrompt(next.name, cancel) { playQueued(next) }
+                } else returnToSource()
             }) { name, tracks, change ->
                 if (name == "浏览队列") {
                     val entries = local.list("queue")
                     strip(null, entry.key, "本地播放队列", entries.map { StripItem(it.key, it.name) }) { key ->
                         val next = entries.first { it.key == key }
-                        change { playLocal(next, true, folder = folder, restore = restore) }
+                        change { playQueued(next) }
                     }
-                } else if (name == "队列") localQueue { next -> change { playLocal(next, true, folder = folder, restore = restore) } }
+                } else if (name == "队列") localQueue { next -> change { playQueued(next) } }
                 else if (tracks.isEmpty()) information(name, "没有可用的$name")
                 else choices(name, tracks)
             }
@@ -2451,12 +2485,7 @@ class Browser(
             val (xml, subtitles) = found.partition { it.first.endsWith(".xml", true) }
             sidecars.set(subtitles)
             activity.runOnUiThread {
-                if (visible && activeDialog[0]?.isShowing == true && player === activeDialog[0]) {
-                    receiveXml?.invoke(xml)
-                    if (subtitles.isEmpty()) return@runOnUiThread
-                    android.widget.Toast.makeText(activity,
-                        "发现 ${subtitles.size} 条同目录字幕，可在「字幕」中切换", android.widget.Toast.LENGTH_SHORT).show()
-                }
+                if (visible && dialog.isShowing && player === dialog) receiveXml?.invoke(xml)
             }
         }
     }
@@ -2634,6 +2663,8 @@ class Browser(
 
     private fun saveQueue(current: Library) {
         legacy.edit().putString("queue-${current.server.account.deviceId}", queueEntries().toString()).apply()
+        remotePlayback?.refreshQueue?.invoke(queue.keys.toList())
+        (menu as? PlayerMenu)?.dismiss()
     }
 
     private fun queueMenu(current: Library, start: (String) -> Unit) {
@@ -4321,19 +4352,10 @@ class Browser(
             choices(reason.hint, options)
         }
 
-        fun offerNext(id: String?, title: String?, autoCountdown: Boolean = true) {
+        fun offerNext(id: String?, title: String?) {
             val cancel = { playbackHost.abortPending(); browse(current.query, replace = true) }
-            if (id == null || title == null) {
-                cancel()
-                return
-            }
-            val playNext = { episode(current, id, queued) }
-            if (autoCountdown) {
-                panel(title, listOf("立即播放" to playNext, "取消连播" to cancel), countdown = playNext)
-            } else {
-                panel("下一集 · $title", listOf("立即播放" to playNext, "返回" to cancel))
-            }
-            menu?.setOnCancelListener { cancel() }
+            if (id == null || title == null) cancel()
+            else nextPrompt(title, cancel) { episode(current, id, queued) }
         }
         submit("正在准备播放…", {
             atStage("获取播放地址") {
@@ -4422,8 +4444,8 @@ class Browser(
             playingId = item.id
             openingTv = null
             player = activity.showPlayer(server, stream, playItem, prefs, ::choices, ::information,
-                ::pickSubtitle, ::prompt, hasQueue = queue.isNotEmpty(), remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it },
-                neighbors = if (queued) queueNeighbors(queue.keys.toList(), item.id) else currentPage?.let { episodes ->
+                ::pickSubtitle, ::prompt, queueKeys = queue.keys.toList(), remoteControl = ::updateRemotePlayback, host = playbackHost, ownsDialog = { player === it },
+                neighbors = if (queued) null else currentPage?.let { episodes ->
                     { update ->
                         browsing.submit {
                             try {
@@ -4450,7 +4472,7 @@ class Browser(
                         true
                     }
                 }) else null,
-                holdForNext = autoNext && (series != null || queued),
+                hasNextCandidate = series != null || queued,
                 prepareNext = prepareNext, explicitKernel = request.kernel, secondarySubtitle = request.secondarySubtitle, primarySubtitle = subtitle,
                 onStarted = {
                     playbackStarted = true
@@ -4501,13 +4523,13 @@ class Browser(
                         ended && queued -> {
                             val index = queue.keys.indexOf(item.id)
                             val next = if (index >= 0) queue.entries.elementAtOrNull(index + 1) else null
-                            offerNext(next?.key, next?.value, autoCountdown = autoNext)
+                            offerNext(next?.key, next?.value)
                         }
                         ended && series != null -> {
                             submit("正在查找下一集…", {
                                 server.adjacentEpisode(series, item.id, true)
                             }) { next ->
-                                if (visible) offerNext(next?.id, next?.title, autoCountdown = autoNext)
+                                if (visible) offerNext(next?.id, next?.title)
                             }
                         }
                         else -> if (!privatePlayback && current.item?.id == item.id) {

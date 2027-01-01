@@ -24,6 +24,7 @@ import kotlin.math.abs
 internal class PlayerControls(
     val reveal: () -> Unit,
     val adjacent: (Boolean, Boolean) -> Unit,
+    val updateQueue: (List<String>) -> Unit,
     val scheduleHide: () -> Unit,
     val updateSkip: (String?, Long) -> Unit,
     val skip: (String, Long) -> Unit,
@@ -34,7 +35,7 @@ internal class PlayerControls(
 
 internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, player: KernelSession,
                             video: Video, stream: Stream, server: Server?,
-                            danmaku: DanmakuView, hasQueue: Boolean, openPanel: (String) -> Unit, finishEnded: (Boolean) -> Unit): PlayerControls {
+                            danmaku: DanmakuView, queued: Boolean, openPanel: (String) -> Unit, finishEnded: (Boolean) -> Unit): PlayerControls {
     val handler = Handler(dialog.context.mainLooper)
     val settings = player.settings
     val simple = settings.getBoolean("simpleHud", false)
@@ -537,21 +538,32 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     val next = addBtn(leftButtons, "下一集", 36, marginLeft = 8) { openPanel("下一集") }
     next.visibility = View.GONE
 
-    val listAction = when {
-        video.seriesId != null -> "选集"
-        hasQueue -> "浏览队列"
-        else -> null
+    fun adjacent(before: Boolean, after: Boolean) {
+        previous.visibility = if (before) View.VISIBLE else View.GONE
+        next.visibility = if (after) View.VISIBLE else View.GONE
     }
+    var listAction: String? = null
     fun showList() {
-        if (listAction == null) return
+        val action = listAction ?: return
         collapse()
-        openPanel(listAction)
+        openPanel(action)
     }
     val down = PlaybackButton(dialog.context, "下拉").apply {
         isFocusable = false
-        contentDescription = listAction
-        visibility = if (listAction == null) View.GONE else View.VISIBLE
         setOnClickListener { showList() }
+    }
+    fun updateQueue(keys: List<String>) {
+        if (queued) {
+            val index = keys.indexOf(video.id)
+            adjacent(index > 0, index >= 0 && index < keys.lastIndex)
+        }
+        listAction = when {
+            video.seriesId != null -> "选集"
+            keys.isNotEmpty() -> "浏览队列"
+            else -> null
+        }
+        down.contentDescription = listAction
+        down.visibility = if (listAction == null) View.GONE else View.VISIBLE
     }
     val actionLayer = FrameLayout(dialog.context)
     controls.addView(actionLayer)
@@ -1056,10 +1068,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         }
     }
 
-    return PlayerControls(::reveal, { before, after ->
-        previous.visibility = if (before) View.VISIBLE else View.GONE
-        next.visibility = if (after) View.VISIBLE else View.GONE
-    }, ::scheduleHide, { name, end ->
+    return PlayerControls(::reveal, ::adjacent, ::updateQueue, ::scheduleHide, { name, end ->
         if (undo == null) {
             skipEnd = end
             if (skip.text != name.orEmpty()) skip.text = name
