@@ -96,7 +96,7 @@ class Stream(val url: String, val headers: Map<String, String>, val hls: Boolean
              val dolbyVision: DolbyVisionInfo? = null,
              val dolbyVisionBaseLayer: DolbyVisionBaseLayer? = null, val discImage: Boolean = false,
              val discPlaylist: Boolean = false, val discDirectory: Boolean = false,
-             val strm: Boolean = false, val canRetryDolbyVisionBaseLayer: Boolean = false) {
+             val strm: Boolean = false, val canRetryDolbyVisionBaseLayer: Boolean = false, val live: Boolean = false) {
     @Volatile var redirected = false
     @Volatile var activeKernel: String? = null
 }
@@ -1175,7 +1175,8 @@ class Server(address: String, private val deviceId: String, private val transpor
             source.optBoolean("IsRemote") || !sameServer(url) || url.substringBefore('?').endsWith(".strm", true) ||
                 source.text("Container").equals("strm", true) ||
                 source.text("Path").substringBefore('?').substringBefore('#').endsWith(".strm", true),
-            canRetryDolbyVisionBaseLayer = compatibleLayer != null && layer == null)
+            canRetryDolbyVisionBaseLayer = compatibleLayer != null && layer == null,
+            live = source.optBoolean("IsInfiniteStream") || source.text("LiveStreamId").isNotBlank())
     }
 
     private fun mediaUrl(path: String): String {

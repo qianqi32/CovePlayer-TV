@@ -23,6 +23,7 @@ internal object ProfileBackup {
         "resumeBackSeconds" to listOf(0, 3, 5, 10),
         "audioBoostDb" to listOf(0, 3, 6, 9, 12, 15),
         "exoBufferSeconds" to listOf(0, 6, 12, 18, 30, 60),
+        "mpvLanes" to listOf(0, 2, 3, 4),
         "mpvCacheMiB" to listOf(16, 32, 64, 128), "mdkBufferSeconds" to listOf(4, 8, 15, 30),
         "quality" to (0..3).toList(), "dmSize" to listOf(14, 18, 20, 24, 30),
         "dmOpacity" to listOf(30, 50, 70, 85, 100), "dmArea" to listOf(25, 50, 75, 100),

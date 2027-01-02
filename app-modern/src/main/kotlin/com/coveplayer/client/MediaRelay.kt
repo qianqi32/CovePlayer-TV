@@ -11,7 +11,11 @@ import java.util.UUID
 import java.util.concurrent.Executors
 
 // 只提供本次选中的文件。鉴权、跳转、局域网策略和 SMB 定位仍由原数据源处理。
-internal class MediaRelay(private val source: DataSource.Factory, private val uri: String) : Closeable {
+internal class MediaRelay(private val source: DataSource.Factory, private val uri: String, lanes: Int = 0) : Closeable {
+    private val window = lanes.takeIf { it in 2..4 }?.let { RangeWindow(it) }
+    val status get() = window?.status ?: "单路"
+    fun cancelWindow() = window?.cancel() ?: Unit
+    @Volatile private var ranges = false
     private val server = ServerSocket(0, 4, InetAddress.getByName("127.0.0.1"))
     private val path = "/${UUID.randomUUID()}"
     val url = "http://127.0.0.1:${server.localPort}$path"
@@ -95,7 +99,14 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
                 val size = readSource { data.open(DataSpec.Builder().setUri(uri).build()) }
                 // 只有完整响应的长度可以复用于后续跳播，206 可能只返回一段。
                 val rangeHeader = data.responseHeaders.entries.firstOrNull { it.key.equals("Content-Range", true) }
+                val full = rangeHeader?.value?.singleOrNull()?.substringAfter('/')?.toLongOrNull()
                 if (rangeHeader == null && size >= 0) fileLength = size
+                if (full != null && full == size) fileLength = full
+                ranges = fileLength > 0 && data.responseHeaders.any { (k, v) ->
+                    k.equals("Accept-Ranges", true) && v.any { it.equals("bytes", true) }
+                } && data.responseHeaders.none { (k, v) ->
+                    k.equals("Content-Type", true) && v.any { it.contains("mpegurl", true) || it.contains("dash+xml", true) }
+                }
                 size
             } else cached
             val actualStart = when {
@@ -142,6 +153,29 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
             if (head) return
             val buffer = ByteArray(32 * 1024)
             var sent = 0L
+            if (window != null && !window.degraded && ranges && knownTotal == fileLength && length > 2 * 1024 * 1024) {
+                data.close()
+                sent = window.transfer(actualStart, length, output) { lease, offset, count ->
+                    val chunk = lease.wrap(source).createDataSource()
+                    try {
+                        chunk.open(DataSpec.Builder().setUri(uri).setPosition(offset).setLength(count.toLong()).build())
+                        val expected = "bytes $offset-${offset + count - 1}/$knownTotal"
+                        if (chunk.responseHeaders.none { (k, v) -> k.equals("Content-Range", true) && expected in v })
+                            throw IOException("分段范围不匹配")
+                        val bytes = ByteArray(count)
+                        var n = 0
+                        while (n < count) {
+                            val read = chunk.read(bytes, n, count - n)
+                            if (read <= 0) throw IOException("分段提前结束")
+                            n += read
+                        }
+                        bytes
+                    } finally { chunk.close() }
+                }
+                if (sent == length) return
+                data = upstream.createDataSource()
+                readSource { data.open(DataSpec.Builder().setUri(uri).setPosition(actualStart + sent).build()) }
+            }
             while (!server.isClosed && (length < 0 || sent < length)) {
                 val count = if (length < 0) buffer.size else minOf(buffer.size.toLong(), length - sent).toInt()
                 val bytes = readSource {
@@ -180,6 +214,7 @@ internal class MediaRelay(private val source: DataSource.Factory, private val ur
             clients.forEach { runCatching { it.close() } }
             workers.shutdownNow()
         }
+        window?.close()
         connections.close()
     }
 }

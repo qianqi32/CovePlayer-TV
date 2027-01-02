@@ -112,7 +112,7 @@ internal val http = OkHttpClient.Builder()
         val target = url.uri()
         RequestCooldown.check(target)
         val response = chain.proceed(chain.request())
-        if (response.code() == 429) {
+        if (response.code() == 429 && RangeWindow.speculative.get() != true) {
             val retryAfter = response.header("Retry-After")
             val trace = chain.request().tag(RequestTrace::class.java)
             val reason = response.use { trace?.let { response.serverReason(it.secrets) }.orEmpty() }

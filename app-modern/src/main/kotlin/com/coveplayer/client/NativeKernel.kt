@@ -37,7 +37,13 @@ internal fun createKernel(context: Context, name: String, stream: Stream, data: 
         android.widget.Toast.makeText(context, "此模拟器的 MDK 硬解渲染不兼容，本次使用软件解码", android.widget.Toast.LENGTH_LONG).show()
     }
     return NativeKernel(context, name, stream, data, if (name == "MDK" && mixedEmulator) "软件优先" else decoder, buffer, passthrough,
-        decoderPrefs.getString("mpvShader", "关闭") ?: "关闭", decoderPrefs.getString("assOverride", "原样") ?: "原样", decoderPrefs.getString("mpvOptions", "").orEmpty())
+        decoderPrefs.getString("mpvShader", "关闭") ?: "关闭", decoderPrefs.getString("assOverride", "原样") ?: "原样", decoderPrefs.getString("mpvOptions", "").orEmpty(),
+        if (name == "MPV" && !context.reducedMemory() && !stream.live && !stream.hls &&
+            !stream.discImage && !stream.discPlaylist && !stream.discDirectory &&
+            stream.method in listOf("DirectPlay", "DirectStream", "WebDAV") &&
+            stream.url.substringBefore(':') in listOf("http", "https") &&
+            stream.url.substringBefore('?').substringAfterLast('.').lowercase() !in listOf("m3u8", "mpd", "iso", "mpls"))
+            decoderPrefs.getInt("mpvLanes", 0) else 0)
 }
 
 internal object NativeBridge {
@@ -70,7 +76,7 @@ internal object NativeBridge {
 @Suppress("DEPRECATION")
 private class NativeKernel(context: Context, name: String, private val stream: Stream,
                            private val data: DataSource.Factory, private val decoder: String, private val buffer: Int,
-                           private val passthroughRequested: Boolean, private val shader: String, private var assMode: String, private val options: String) :
+                           private val passthroughRequested: Boolean, private val shader: String, private var assMode: String, private val options: String, private val lanes: Int) :
     PlaybackKernel(name), SurfaceHolder.Callback {
     override val view = SurfaceView(context)
     override val videoSurfaceView get() = view
@@ -119,7 +125,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     // 句柄和文件服务只由播放线程读写，界面回调按 Surface 代次丢弃过期结果。
     private var handle = 0L
-    private var relay: MediaRelay? = null
+    @Volatile private var relay: MediaRelay? = null
 
     private fun supportedPassthroughCodecs(): String {
         if (!passthroughRequested || android.os.Build.VERSION.SDK_INT < 24) return ""
@@ -189,7 +195,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
             try {
                 if (owner != generation) return@post
                 val (configDir, cacheDir) = if (name == "MPV") prepareMpvDirs(view.context) else "" to ""
-                val file = MediaRelay(data, stream.url)
+                val file = MediaRelay(data, stream.url, lanes)
                 relay = file
                 val shaders = if (name == "MPV") shaderPaths() else ""
                 val zeroCopy = decoder == MPV_ZERO_COPY && shaders.isEmpty()
@@ -352,6 +358,7 @@ private class NativeKernel(context: Context, name: String, private val stream: S
     }
 
     override fun seekTo(position: Long) {
+        relay?.cancelWindow()
         frozenSince = 0L
         currentPosition = position
         if (playbackState != Player.STATE_READY) {
@@ -448,9 +455,10 @@ private class NativeKernel(context: Context, name: String, private val stream: S
 
     override fun osdInfo() = runtimeDetails.lineSequence().filter { line ->
         line.startsWith("视频") || line.startsWith("音频") || line.startsWith("解码后色彩")
-    }.take(6).joinToString("\n").ifBlank { super.osdInfo() }.let { "媒体与解码信息\n$it" }
+    }.take(6).joinToString("\n").ifBlank { super.osdInfo() }.let { "媒体与解码信息\n$it" + if (name == "MPV") "\n拉流 · ${relay?.status ?: "单路"}" else "" }
 
     override fun details() = buildString {
+        if (name == "MPV") appendLine("拉流 · ${relay?.status ?: "单路"}")
         appendLine("音频输出   ${audioOutputStatus()}")
         appendLine("隧道播放   关闭")
         if (name == "MDK") appendLine("音频直通   未接入 · 普通解码")

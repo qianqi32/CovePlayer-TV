@@ -3907,6 +3907,11 @@ class Browser(
             controls.seekStep(false, ::prompt, ::information), controls.longPressSpeed(), toggle("返回键退出确认", "confirmExit", true)))
         groups.addAll(controls.groups())
         if ("MPV" in kernels) groups.add("MPV 高级设置" to listOf(
+            "MPV 多线程加速 · ${prefs.getInt("mpvLanes", 0).let { if (it == 0 || activity.reducedMemory()) "关闭" else "$it 路" }}" to {
+                choices("MPV 多线程加速 · 低内存设备自动关闭", ProfileBackup.numbers.getValue("mpvLanes").map { n ->
+                    (if (n == 0) "关闭" else "$n 路") to { prefs.edit().putInt("mpvLanes", n).apply(); reload() }
+                })
+            },
             "自定义参数 · ${prefs.getString("mpvOptions", "").orEmpty().ifEmpty { "默认" }}" to {
                 inputText("MPV · scale/cscale/dscale/deband/interpolation · 用分号分隔，留空重置") { raw ->
                     val options = raw.split(';').map { it.trim() }.filter { it.isNotEmpty() }
