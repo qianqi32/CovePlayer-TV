@@ -99,7 +99,7 @@ internal class PlayerOptions(
             val policy = player.settings.skipPolicy("skipCredits")
             if (policy == "关闭") return prompt(null, 0)
             if (!skippedCredits && policy == "自动跳过") {
-                if (duration - ending.last - 1 >= 20_000L) {
+                if (protectOutro(duration, ending.last + 1)) {
                     return prompt("检测到片尾后还有 ${((duration - ending.last - 1) / 1000)} 秒内容，可能含彩蛋 · 按确认跳过", ending.last + 1)
                 }
                 skippedCredits = true
@@ -169,15 +169,16 @@ internal class PlayerOptions(
     }
 
     private fun style(subtitles: androidx.media3.ui.SubtitleView) {
-        val preset = prefs.getString("subtitlePreset", "影院默认")
-        val presetSize = mapOf("动漫描边" to "大", "黑底高对比" to "大", "柔和护眼" to "标准", "纯净大字" to "特大")[preset]
-        val presetColor = mapOf("动漫描边" to "白色", "黑底高对比" to "黄色", "柔和护眼" to "青色", "纯净大字" to "白色")[preset]
-        subtitles.setFractionalTextSize(sizes.getValue(presetSize ?: selection("size", sizes)))
+        subtitles.setFractionalTextSize(sizes.getValue(selection("size", sizes)))
         subtitles.setBottomPaddingFraction(positions.getValue(selection("position", positions)))
         subtitles.setApplyEmbeddedStyles(selection("color", colors) == "白色" && selection("size", sizes) == "标准")
-        subtitles.setStyle(CaptionStyleCompat(colors.getValue(presetColor ?: selection("color", colors)),
-            if (preset == "黑底高对比") Color.BLACK else Color.TRANSPARENT, Color.TRANSPARENT,
-            CaptionStyleCompat.EDGE_TYPE_OUTLINE, Color.BLACK, subtitleTypeface(subtitles)))
+        subtitles.setStyle(CaptionStyleCompat(colors.getValue(selection("color", colors)),
+            Color.argb(prefs.getInt("subtitleOpacity", 0) * 255 / 100, 0, 0, 0), Color.TRANSPARENT,
+            when (prefs.getString("subtitleEdge", "描边")) {
+                "阴影" -> CaptionStyleCompat.EDGE_TYPE_DROP_SHADOW
+                "无" -> CaptionStyleCompat.EDGE_TYPE_NONE
+                else -> CaptionStyleCompat.EDGE_TYPE_OUTLINE
+            }, Color.BLACK, subtitleTypeface(subtitles)))
     }
 
     private fun subtitleTypeface(subtitles: androidx.media3.ui.SubtitleView): Typeface? {
@@ -338,16 +339,18 @@ internal class PlayerOptions(
 
     fun showInfo() = information(video.title, playbackInfo())
 
+    lateinit var delays: OutputDelays
+
     fun adjustAudioDelay() {
         val current = player.active.audioDelayMs
         val steps = listOf(-500L, -100L, 100L, 500L).map { step ->
             val label = if (step > 0) "音频延后 $step ms" else "音频提前 ${-step} ms"
             label to {
-                player.active.setAudioDelay(current + step)
+                delays.change(audio = delays.current.audio + step)
                 adjustAudioDelay()
             }
         }
-        choices("音画同步偏移 · $current ms", steps + listOf("归零" to { player.active.setAudioDelay(0L) }, "完成" to {}))
+        choices("${delays.output.label} · 音画同步偏移 · $current ms", steps + listOf("归零" to { delays.change(audio = 0) }, "重置当前设备延迟" to delays::reset, "完成" to {}))
     }
 
     fun adjustEmbeddedSubtitleDelay() {
@@ -355,21 +358,16 @@ internal class PlayerOptions(
         val steps = listOf(-1000L, -100L, 100L, 1000L).map { step ->
             val label = if (step > 0) "延后 $step ms" else "提前 ${-step} ms"
             label to {
-                player.active.setEmbeddedSubtitleDelay(current + step)
+                delays.change(text = delays.current.text + step)
                 adjustEmbeddedSubtitleDelay()
             }
         }
-        choices("内置字幕偏移 · $current ms", steps + listOf("归零" to { player.active.setEmbeddedSubtitleDelay(0L) }, "完成" to {}))
+        choices("${delays.output.label} · 内置字幕偏移 · $current ms", steps + listOf("归零" to { delays.change(text = 0) }, "重置当前设备延迟" to delays::reset, "完成" to {}))
     }
 
     fun subtitleStyle() {
         val controls = PlayerSettings(prefs, choices, ::applyPreferences)
-        val preset = prefs.getString("subtitlePreset", "影院默认")
-        choices("字幕样式", listOf("字幕预设 · $preset" to {
-            choices("字幕预设", ProfileBackup.labels.getValue("subtitlePreset").map { value ->
-                (if (value == preset) "✓  $value" else value) to { prefs.edit().putString("subtitlePreset", value).apply(); applyPreferences() }
-            })
-        }, controls.chineseSubs()) + controls.subtitleStyle(player.surface.context.filesDir))
+        choices("字幕样式", listOf(controls.chineseSubs()) + controls.subtitleStyle(player.surface.context.filesDir))
     }
 
     fun tracks(type: Int): List<Pair<String, () -> Unit>> {
@@ -462,3 +460,5 @@ internal class PlayerOptions(
         }
     }
 }
+
+internal fun protectOutro(duration: Long, end: Long) = duration > end && duration - end >= 20_000L

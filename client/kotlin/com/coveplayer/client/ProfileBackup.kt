@@ -24,6 +24,7 @@ internal object ProfileBackup {
         "resumeBackSeconds" to listOf(0, 3, 5, 10),
         "audioBoostDb" to listOf(0, 3, 6, 9, 12, 15),
         "exoBufferSeconds" to listOf(0, 6, 12, 18, 30, 60),
+        "subtitleOpacity" to listOf(0, 25, 50, 75, 100),
         "mpvLanes" to listOf(0, 2, 3, 4),
         "mpvCacheMiB" to listOf(16, 32, 64, 128), "mdkBufferSeconds" to listOf(4, 8, 15, 30),
         "quality" to (0..3).toList(), "dmSize" to listOf(14, 18, 20, 24, 30),
@@ -51,7 +52,7 @@ internal object ProfileBackup {
         "secondarySize" to setOf("小", "标准", "大"),
         "resize" to setOf("适应屏幕", "裁剪铺满", "拉伸"), "size" to setOf("小", "标准", "大", "特大"),
         "color" to setOf("白色", "黄色", "青色"), "position" to setOf("底部", "稍高", "上移"),
-        "subtitlePreset" to setOf("影院默认", "动漫描边", "黑底高对比", "柔和护眼", "纯净大字"),
+        "subtitlePreset" to subtitlePresets.keys, "subtitleEdge" to setOf("描边", "阴影", "无"),
         "homeType" to setOf("Movie,Series", "Movie,Series,Episode", "Movie", "Series", "Episode"),
         "refreshRateMode" to RefreshRateMode.entries.map { it.name }.toSet()
     )

@@ -269,7 +269,8 @@ internal class SubtitleTimeline(
     private var generation = 0
     private var styled = false
     private var lastEnd = LongArray(0)
-    private var delay = 0L
+    lateinit var delays: OutputDelays
+    private val delay get() = delays.current.text
     private var current = ""
     private var reader: Thread? = null
     private var retryStyle: (() -> Unit)? = null
@@ -338,7 +339,6 @@ internal class SubtitleTimeline(
                     current = ""
                     overlay.setCues(emptyList())
                     if (result.script != null && !styled) information("外挂字幕", if (blocked) "ASS 连续失败，已使用文字模式，可手动重新启用" else "无法解析原始样式，已使用文字模式")
-                    delay = 0L
                     var latest = 0L
                     lastEnd = LongArray(lines.size) { i ->
                         latest = maxOf(latest, lines[i].end)
@@ -476,11 +476,11 @@ internal class SubtitleTimeline(
         val steps = listOf(-1000, -100, 100, 1000).map { step ->
             val title = if (step > 0) "延后 $step ms" else "提前 ${-step} ms"
             title to {
-                delay += step
+                delays.change(text = delay + step)
                 adjust()
             }
         }
-        choices("外挂字幕偏移 · $delay ms", steps + listOf("归零" to { delay = 0L }, "完成" to {}))
+        choices("${delays.output.label} · 外挂字幕偏移 · $delay ms", steps + listOf("归零" to { delays.change(text = 0) }, "重置当前设备延迟" to delays::reset, "完成" to {}))
     }
 
     private fun timeline(results: List<Caption>, offset: Int) {

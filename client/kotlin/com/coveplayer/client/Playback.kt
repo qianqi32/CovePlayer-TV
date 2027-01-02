@@ -365,7 +365,6 @@ internal fun Activity.showPlayer(
     val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline, second, prefetch,
         bluRay, changeAngle)
     startup?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
-    player.configure = options::applyPreferences
     if (server == null) options.segmentStatus = "本地标记"
     val segmentReader = if (server == null) null else Thread {
         val remote = runCatching { server.mediaSegments(video.id) }
@@ -395,6 +394,21 @@ internal fun Activity.showPlayer(
     val root = FrameLayout(dialog.context)
     root.addView(view)
     val danmaku = DanmakuView(dialog.context, player, video, prefs, choices, prompt, information)
+    val delays = prefs.outputDelays { delay ->
+        player.active.setAudioDelay(delay.audio)
+        player.active.setEmbeddedSubtitleDelay(delay.text)
+        danmaku.subtitleOffset = delay.text
+        danmaku.resetClock()
+    }
+    options.delays = delays
+    timeline.delays = delays
+    second.delays = delays
+    var stopOutputs: (() -> Unit)? = null
+    player.configure = {
+        options.applyPreferences()
+        if (stopOutputs == null) stopOutputs = watchOutputs(app, delays::select)
+        else delays.select(delays.output)
+    }
     if (registerXml == null) danmaku.localFiles(emptyList())
     else registerXml { files ->
         if (released) return@registerXml
@@ -688,6 +702,7 @@ internal fun Activity.showPlayer(
         nextPrefetch?.cancel(true)
         neighborRead?.cancel(true)
         segmentReader?.interrupt()
+        stopOutputs?.invoke()
         timeline.release()
         second.release()
         danmaku.stop()

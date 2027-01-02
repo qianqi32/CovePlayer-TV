@@ -270,7 +270,18 @@ internal class PlayerSettings(
                 }
             })
         }
-        return listOf(label("字号", "size", "标准"), label("次字幕字号", "secondarySize", "标准"), label("颜色", "color", "白色"),
+        val preset = "字幕预设 · ${prefs.getString("subtitlePreset", "影院默认")}" to {
+            choose("套用后可继续微调", subtitlePresets.map { (name, style) ->
+                "$name · ${style.size} · ${style.color} · ${style.edge} · 黑底 ${style.opacity}% · ${style.position}" to {
+                    val edit = prefs.edit().putString("subtitlePreset", name)
+                    style.write { key, value -> edit.putString(key, value) }
+                    edit.putInt("subtitleOpacity", style.opacity).apply()
+                    refresh()
+                }
+            })
+        }
+        return listOf(preset, label("字幕边缘", "subtitleEdge", "描边"), number("背景不透明度", "subtitleOpacity", 0, "%"),
+            label("字号", "size", "标准"), label("次字幕字号", "secondarySize", "标准"), label("颜色", "color", "白色"),
             label("位置", "position", "底部"), fontChoice)
     }
 
@@ -323,3 +334,19 @@ internal class PlayerSettings(
         },
     ) + kernels.map { "$it 高级设置" to advanced(it) }
 }
+
+internal data class SubtitlePreset(val size: String, val color: String, val position: String, val edge: String, val opacity: Int) {
+    fun write(put: (String, String) -> Unit) {
+        put("size", size)
+        put("color", color)
+        put("position", position)
+        put("subtitleEdge", edge)
+    }
+}
+
+internal val subtitlePresets = linkedMapOf(
+    "影院默认" to SubtitlePreset("标准", "白色", "底部", "描边", 0),
+    "动漫描边" to SubtitlePreset("大", "白色", "稍高", "描边", 0),
+    "黑底高对比" to SubtitlePreset("大", "黄色", "底部", "无", 100),
+    "柔和护眼" to SubtitlePreset("标准", "青色", "稍高", "阴影", 25),
+    "纯净大字" to SubtitlePreset("特大", "白色", "底部", "阴影", 0))

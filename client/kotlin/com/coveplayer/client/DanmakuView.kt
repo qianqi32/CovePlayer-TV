@@ -208,7 +208,9 @@ internal class DanmakuView(
     private var lastDrawAt = 0L
     private val fongmi get() = prefs.getBoolean("dmFongmi", false)
     private var status = "未加载"
-    private var delay = 0L
+    var subtitleOffset = 0L
+    private var manualOffset = 0L
+    private val delay get() = manualOffset + subtitleOffset
     private var xmlFiles = emptyList<Pair<String, () -> java.io.InputStream>>()
     private val seriesMatch = video.seriesId?.let { "dmSeries-$it-${video.seasonNumber}" }
     private val season = video.seasonId?.let { "dmSeason-$it" }
@@ -549,10 +551,10 @@ internal class DanmakuView(
             })
         }
         options.addAll(PlayerSettings(prefs, choices, { applyStyle(); if (original.isNotEmpty()) showComments(original) }).danmakuStyle(defaultReduced))
-        options.add("时间偏移 · $delay ms" to {
+        options.add("弹幕额外偏移 · $manualOffset ms" to {
             choices("弹幕时间偏移", listOf(-5000, -1000, -100, 0, 100, 1000, 5000).map { step ->
                 (if (step == 0) "归零" else "$step ms") to {
-                    delay = if (step == 0) 0L else delay + step
+                    manualOffset = if (step == 0) 0L else manualOffset + step
                     invalidate()
                 }
             })
