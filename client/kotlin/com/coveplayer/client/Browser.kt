@@ -1075,6 +1075,34 @@ class Browser(
             }
         }
         return phoneMain {
+            if (action == "danmaku" || action == "onlineSubs") {
+                if (!visible || busy || player != null || menu?.isShowing == true)
+                    return@phoneMain PhoneReply("请返回电视主界面并关闭弹窗")
+                val source = runCatching { PhoneSource(action, JSONObject(value)) }.getOrNull()
+                    ?: return@phoneMain PhoneReply("请检查 HTTPS 根地址和所选服务的必填凭据")
+                val server = library?.server
+                if (!source.local && server == null) return@phoneMain PhoneReply("请先登录，或选择本地播放与 DLNA")
+                val store = if (source.local) local.prefs else prefs
+                val scope = if (source.local) "本地播放与 DLNA" else "当前账号"
+                val note = if (MediaServices.sessionOnly) "旧系统仅在本次运行保留凭据。" else ""
+                panel("保存手机发来的配置", listOf("取消" to {}, "确认保存" to save@{
+                    if (!visible || busy || !source.local && (library?.server !== server || prefs !== store))
+                        return@save information("配置未保存", "账号或电视状态已变化，请重新发送")
+                    if (action == "danmaku") {
+                        DanmakuSettings(store, services, ::choices, ::prompt, ::information,
+                            changed = { information("弹幕源", "已保存，下一次播放时生效") })
+                            .saveEndpoint(source.address, false, source.fields.getOrNull(0).orEmpty(),
+                                source.fields.getOrNull(1).orEmpty(), source.enabled)
+                    } else {
+                        submit("正在保存…", { MediaServices.save(store, source.provider, JSONArray(source.fields)) },
+                            recover = { information("在线字幕", "无法保存，请检查设备密钥库") }) {
+                            information("在线字幕", "已保存 ${source.provider} 配置")
+                        }
+                    }
+                }), description = "$scope · ${source.summary}\n确认后将替换对应配置。$note", focusIndex = 0)
+                proxyDialog = menu
+                return@phoneMain PhoneReply("已送达，请在电视上确认保存")
+            }
             if (action == "translation") {
                 if (busy || player != null || menu?.isShowing == true) return@phoneMain PhoneReply("请先关闭电视上的弹窗或播放器")
                 val profile = runCatching { TranslationProfile(JSONObject(value)) }.getOrNull()
@@ -1086,7 +1114,7 @@ class Browser(
             }
             val remote = remotePlayback
             if (proxyDialog?.isShowing == true && action in setOf("key", "text", "proxy", "subscription")) {
-                return@phoneMain PhoneReply("请在电视上确认或取消代理设置")
+                return@phoneMain PhoneReply("请在电视上确认或取消设置")
             }
             when (action) {
                 "subscription" -> {

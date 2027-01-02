@@ -222,8 +222,8 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
                         return null
                     }
                     val action = values["action"].orEmpty().take(32)
-                    val value = if (action == "translation") org.json.JSONObject(values).toString() else values["value"].orEmpty()
-                    command(action, if (action == "subscription") value else value.take(4096), values["extra"].orEmpty().take(256))
+                    val value = if (action in listOf("translation", "danmaku", "onlineSubs")) org.json.JSONObject(values).toString() else values["value"].orEmpty()
+                    command(action, if (action in listOf("subscription", "danmaku", "onlineSubs")) value else value.take(4096), values["extra"].orEmpty().take(256))
                 }
             } catch (_: Exception) { PhoneReply("操作失败，请刷新状态后重试") }
             reply.results?.let { results = it }
@@ -405,6 +405,25 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
         load();
         </script>""")
 
+    private fun sourceForms(): String {
+        val scope = """<label>保存位置<select name="scope"><option value="account">当前账号</option><option value="local">本地播放与 DLNA</option></select></label>
+            <p class="muted">工作台使用局域网明文 HTTP，仅在可信网络填写。电视确认后才保存。</p>"""
+        return """<section><h3>弹幕源配置</h3><form method="post" action="$remotePath" autocomplete="off">
+            $scope<select name="provider"><option>LogVar v2</option><option>弹弹Play</option></select>
+            <label>HTTPS 根地址<input type="url" name="endpoint" required maxlength="2048"></label>
+            <label>弹弹Play App ID<input name="appId" maxlength="128"></label>
+            <label>弹弹Play App Secret<input type="password" name="appSecret" maxlength="1024"></label>
+            <label><input type="checkbox" name="enabled" checked>开启弹幕</label>
+            <button name="action" value="danmaku">发送到电视</button></form></section>
+            <section><h3>在线字幕配置</h3><form method="post" action="$remotePath" autocomplete="off">
+            $scope<select name="provider"><option>ASSRT</option><option>OpenSubtitles</option></select>
+            <label>ASSRT Token<input type="password" name="assrt" maxlength="1024"></label>
+            <label>OpenSubtitles API Key<input type="password" name="apiKey" maxlength="1024"></label>
+            <label>OpenSubtitles 用户名<input name="username" maxlength="256"></label>
+            <label>OpenSubtitles 密码<input type="password" name="password" maxlength="1024"></label>
+            <button name="action" value="onlineSubs">发送到电视</button></form></section>"""
+    }
+
     private fun workbench(message: String = ""): String {
         val info = runCatching { state() }.getOrElse { PhoneState("未连接", "电视暂时不可用") }
         fun button(action: String, label: String, value: String = "") = "<form method=\"post\" action=\"$remotePath\"><input type=\"hidden\" name=\"value\" value=\"${escape(value)}\"><button name=\"action\" value=\"$action\">${escape(label)}</button></form>"
@@ -413,7 +432,7 @@ internal class PhoneSetup(address: Inet4Address, private val state: () -> PhoneS
         val subscription = if (nodeEngine == null) "" else """<section><h3>Mihomo 订阅</h3><form method="post" action="$remotePath" autocomplete="off"><textarea name="value" rows="5" style="width:100%" placeholder="HTTPS 订阅地址、Clash YAML 或 Base64 节点列表" required></textarea><p class="muted">工作台通过局域网明文传输，请只在可信网络使用。导入及节点选择需要电视确认。</p><button name="action" value="subscription">发送订阅</button></form></section>"""
         val migration = if (android.os.Build.VERSION.SDK_INT < 26) "" else """<section><h3>批量迁移服务器</h3><form method="post" action="$remotePath" enctype="multipart/form-data"><input type="file" name="sessions" accept=".json,application/json" required><p class="muted">仅上传 TV 或原版 V7 加密备份。请在电视上输入口令，确认后工作台会断开。</p><button>发送加密备份</button></form></section>"""
         val files = info.fonts.joinToString("") { "<option value=\"${escape(it.value)}\">${escape(it.label)}</option>" }
-        return page("CovePlayer TV 工作台", """<p class="muted">已连接 · 闲置 30 分钟后过期</p>${button("disconnect", "结束工作台")}<p class="notice">${escape(message)}</p><section><h3>${escape(info.server)}</h3><p>${escape(info.playback)}</p><progress value="$position" max="${duration.coerceAtLeast(1)}"></progress><p class="muted">${position}s / ${duration}s · <a href="$remotePath">刷新状态</a></p><div class="grid">${button("play", "播放")}${button("pause", "暂停")}${button("stop", "停止")}${button("rewind", "快退")}${button("forward", "快进")}${button("key", "返回", "BACK")}${button("previous", "上一集")}${button("next", "下一集")}</div><form method="post" action="$remotePath"><input name="value" type="number" min="0" max="${duration.coerceAtLeast(1)}" value="$position"><button name="action" value="seek">定位到秒</button></form>${select("version", info.versions, "切换版本")}${select("audio", info.audio, "切换音轨")}${select("subtitle", info.subtitles, "切换字幕")}</section><section><h3>服务器与搜索</h3>${select("account", info.accounts, "切换账号")}<a href="$path">添加服务器与账号</a><form method="post" action="$remotePath"><input name="value" maxlength="256" placeholder="影视名称" required><button name="action" value="search">搜索</button></form>${results.joinToString("") { button("push", it.label, it.value) }}</section><section><h3>遥控器</h3><p class="muted">方向键移动，Enter 确认，Esc 或退格返回，空格播放或暂停。</p><div class="grid">${listOf("DPAD_UP" to "上", "DPAD_LEFT" to "左", "DPAD_CENTER" to "确认", "DPAD_RIGHT" to "右", "DPAD_DOWN" to "下", "BACK" to "返回").joinToString("") { button("key", it.second, it.first) }}</div><form method="post" action="$remotePath"><input name="value" maxlength="4096" placeholder="输入文字"><button name="action" value="text">发送</button></form></section><section><button id="logs" type="button">下载脱敏播放与崩溃日志</button></section>$migration$subscription<section><h3>AI 字幕翻译配置</h3>
+        return page("CovePlayer TV 工作台", """<p class="muted">已连接 · 闲置 30 分钟后过期</p>${button("disconnect", "结束工作台")}<p class="notice">${escape(message)}</p><section><h3>${escape(info.server)}</h3><p>${escape(info.playback)}</p><progress value="$position" max="${duration.coerceAtLeast(1)}"></progress><p class="muted">${position}s / ${duration}s · <a href="$remotePath">刷新状态</a></p><div class="grid">${button("play", "播放")}${button("pause", "暂停")}${button("stop", "停止")}${button("rewind", "快退")}${button("forward", "快进")}${button("key", "返回", "BACK")}${button("previous", "上一集")}${button("next", "下一集")}</div><form method="post" action="$remotePath"><input name="value" type="number" min="0" max="${duration.coerceAtLeast(1)}" value="$position"><button name="action" value="seek">定位到秒</button></form>${select("version", info.versions, "切换版本")}${select("audio", info.audio, "切换音轨")}${select("subtitle", info.subtitles, "切换字幕")}</section><section><h3>服务器与搜索</h3>${select("account", info.accounts, "切换账号")}<a href="$path">添加服务器与账号</a><form method="post" action="$remotePath"><input name="value" maxlength="256" placeholder="影视名称" required><button name="action" value="search">搜索</button></form>${results.joinToString("") { button("push", it.label, it.value) }}</section><section><h3>遥控器</h3><p class="muted">方向键移动，Enter 确认，Esc 或退格返回，空格播放或暂停。</p><div class="grid">${listOf("DPAD_UP" to "上", "DPAD_LEFT" to "左", "DPAD_CENTER" to "确认", "DPAD_RIGHT" to "右", "DPAD_DOWN" to "下", "BACK" to "返回").joinToString("") { button("key", it.second, it.first) }}</div><form method="post" action="$remotePath"><input name="value" maxlength="4096" placeholder="输入文字"><button name="action" value="text">发送</button></form></section><section><button id="logs" type="button">下载脱敏播放与崩溃日志</button></section>$migration$subscription${sourceForms()}<section><h3>AI 字幕翻译配置</h3>
         <form method="post" autocomplete="off">
         <label>档案名称<input required maxlength="100" name="name"></label>
         <label>Base URL（含 /v1）<input required type="url" name="base" maxlength="1024"></label>

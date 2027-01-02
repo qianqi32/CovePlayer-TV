@@ -27,13 +27,24 @@ private class Comment(val time: Long, val text: String, val mode: Int, val color
     var widthPx = -1f
 }
 
+private fun SharedPreferences.danmuAddress(services: CoveServices): String {
+    val address = getString("dmAddress", services.dandanUrl).orEmpty()
+    return when (address) {
+        "session" -> if (MediaServices.configured(this, "danmu"))
+            MediaServices.credentials(this, "danmu").getString(0) else ""
+        "encrypted" -> runCatching { TokenKey.decrypt("danmu-url", getString("dmProtectedUrl", "")!!) }.getOrDefault("")
+        else -> address
+    }
+}
+
 private class DanmuApi(address: String, prefs: SharedPreferences, services: CoveServices) {
     private val endpoint = Uri.parse(address)
     // 地址与凭据必须来自同一套配置，自定义接口不能使用内置应用签名。
     private val builtin = !prefs.contains("dmAddress") && address == services.dandanUrl
     private val appId = if (builtin) services.dandanId else prefs.getString("dmAppId", "").orEmpty()
     private val secret = if (builtin) services.dandanSecret else prefs.getString("dmAppSecret", "").orEmpty().let {
-        if (prefs.getBoolean("dmEncrypted", false) && android.os.Build.VERSION.SDK_INT >= 23)
+        if (prefs.getString("dmAddress", "") == "session") MediaServices.credentials(prefs, "danmu").getString(1)
+        else if (prefs.getBoolean("dmEncrypted", false) && android.os.Build.VERSION.SDK_INT >= 23)
             TokenKey.decrypt("danmu-$appId", it) else it
     }
 
@@ -215,7 +226,7 @@ internal class DanmakuView(
     private val seriesMatch = video.seriesId?.let { "dmSeries-$it-${video.seasonNumber}" }
     private val season = video.seasonId?.let { "dmSeason-$it" }
     private val item = "dmItem-${video.id}"
-    private val address get() = prefs.getString("dmAddress", services.dandanUrl).orEmpty()
+    private val address get() = prefs.danmuAddress(services)
     private val enabled get() = prefs.getBoolean("dmEnabled", false)
     private val keyword = video.seriesName.ifBlank { video.title }
     private var duration = 8000
@@ -572,7 +583,7 @@ internal class DanmakuSettings(
     private val filterChanged: (() -> Unit)? = null,
     private val changed: () -> Unit
 ) {
-    private val address get() = prefs.getString("dmAddress", services.dandanUrl).orEmpty()
+    private val address get() = prefs.danmuAddress(services)
     private val fongmi get() = prefs.getBoolean("dmFongmi", false)
 
     private fun blocked(key: String = "dmBlocked") = prefs.getStringSet(key, emptySet()).orEmpty()
@@ -616,7 +627,7 @@ internal class DanmakuSettings(
             if (services.dandanUrl.isNotEmpty()) add("弹弹Play（内置）" to {
                 val edit = prefs.edit().putBoolean("dmEnabled", true)
                 if (prefs.contains("dmAddress")) {
-                    edit.remove("dmAddress").remove("dmFongmi").remove("dmAppId").remove("dmAppSecret").remove("dmEncrypted")
+                    edit.remove("dmAddress").remove("dmProtectedUrl").remove("dmFongmi").remove("dmAppId").remove("dmAppSecret").remove("dmEncrypted")
                     clearMatches(edit)
                 }
                 edit.apply()
@@ -654,20 +665,34 @@ internal class DanmakuSettings(
         }
     }
 
-    private fun saveEndpoint(value: String, useFongmi: Boolean, id: String = "", secret: String = "") {
-        val encrypted = secret.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= 23
-        val stored = try {
-            if (encrypted) TokenKey.encrypt("danmu-$id", secret) else secret
-        } catch (error: Exception) {
-            return information("弹弹Play", "无法保存授权信息，请检查设备密钥库")
+    fun saveEndpoint(value: String, useFongmi: Boolean, id: String = "", secret: String = "", enabled: Boolean = true) {
+        val prior = address
+        val session = MediaServices.sessionOnly && (secret.isNotEmpty() || '?' in value)
+        val encrypted = !session && secret.isNotEmpty()
+        val edit = prefs.edit().remove("dmProtectedUrl")
+        try {
+            val addressKey = when {
+                session -> {
+                    MediaServices.save(prefs, "danmu", org.json.JSONArray(listOf(value, secret)))
+                    "session"
+                }
+                '?' in value -> {
+                    edit.putString("dmProtectedUrl", TokenKey.encrypt("danmu-url", value))
+                    "encrypted"
+                }
+                else -> value
+            }
+            edit.putString("dmAddress", addressKey).putBoolean("dmEnabled", enabled && value.isNotEmpty())
+                .putBoolean("dmFongmi", useFongmi).putString("dmAppId", id)
+                .putString("dmAppSecret", if (encrypted) TokenKey.encrypt("danmu-$id", secret) else "")
+                .putBoolean("dmEncrypted", encrypted)
+        } catch (_: Exception) {
+            return information("弹幕接口", "无法保存授权信息，请检查设备密钥库")
         }
-        val edit = prefs.edit().putString("dmAddress", value).putBoolean("dmEnabled", value.isNotEmpty())
-            .putBoolean("dmFongmi", useFongmi).putString("dmAppId", id).putString("dmAppSecret", stored)
-            .putBoolean("dmEncrypted", encrypted)
-        if (!prefs.contains("dmAddress") || value != address || useFongmi != fongmi || id != prefs.getString("dmAppId", "")) {
+        if (!prefs.contains("dmAddress") || value != prior || useFongmi != fongmi || id != prefs.getString("dmAppId", "")) {
             clearMatches(edit)
         }
-        edit.apply()
+        if (!edit.commit()) return information("弹幕接口", "配置保存失败")
         changed()
     }
 
