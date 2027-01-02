@@ -84,3 +84,7 @@ internal fun com.coveplayer.core.HttpsOrigin.mediaDataSource(headers: Map<String
     val client = resourceClient(headers, playback = true, session = session)
     return session.wrap(OkHttpDataSource.Factory(client))
 }
+
+internal fun setPreviewScrubbing(player: androidx.media3.exoplayer.ExoPlayer, enabled: Boolean) {
+    if (player.isScrubbingModeEnabled != enabled) player.setScrubbingModeEnabled(enabled)
+}

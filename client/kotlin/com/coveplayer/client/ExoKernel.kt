@@ -505,6 +505,8 @@ internal class ExoKernel(context: Context, private val stream: Stream, private v
     }
 
     override fun setPlaying(play: Boolean) { player.playWhenReady = play }
+    override fun scrubbing(enabled: Boolean) = setPreviewScrubbing(player, enabled)
+
     override fun seekTo(position: Long) {
         lastFrames = -1
         if (titleDuration != null) {

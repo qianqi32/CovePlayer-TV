@@ -401,6 +401,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         }
     }
     fun cancelPreview() {
+        player.scrubbing(false)
         thumbnails?.clear()
         thumbnailCard.visibility = View.GONE
         previewTarget = null
@@ -430,6 +431,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     val commitQuick = Runnable {
         val target = quickTarget ?: return@Runnable
         quickTarget = null
+        player.scrubbing(false)
         previewSteps = 0
         previewDir = 0
         if (player.isCurrentMediaItemSeekable) player.seekTo(target)
@@ -440,6 +442,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         // 遥控器快跳延迟合并，精准定位还要等待确认。按键生效时就结束撤销计时。
         if (player.cancelSkip()) player.play()
         if (!repeated) previewSteps = 0
+        if (precise || repeated) player.scrubbing(true)
         val delta = acceleratedDelta(dir)
         if (precise) {
             val target = ((previewTarget ?: player.currentPosition) + delta).coerceIn(0L, duration)
@@ -725,6 +728,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
     progress.onSeekStart = {
         if (player.cancelSkip()) player.play()
         cancelPreview()
+        player.scrubbing(true)
         handler.removeCallbacks(hide)
     }
     progress.onSeekChanged = { value, user ->
@@ -742,6 +746,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
         }
     }
     progress.onSeekStop = { value ->
+        player.scrubbing(false)
         thumbnails?.clear()
         thumbnailCard.visibility = View.GONE
         val duration = player.duration.takeIf { it > 0 } ?: video.durationMs
@@ -845,6 +850,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
                             if (duration > 0) minOf(it, duration) else it
                         }
                         dragTarget = target
+                        player.scrubbing(true)
                         previewTarget = target
                                 if (duration > 0) progress.progress = (target * progress.max / duration).toInt()
                         elapsed.text = clock(target)
@@ -877,6 +883,7 @@ internal fun attachControls(dialog: Dialog, root: FrameLayout, surface: View, pl
                     return@setOnTouchListener true
                 }
                 if (gestureMode == 1) {
+                    player.scrubbing(false)
                     val target = dragTarget
                     dragTarget = null
                     previewTarget = null

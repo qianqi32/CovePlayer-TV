@@ -197,7 +197,10 @@ internal fun Activity.showPlayer(
     val upstream = sourceLease?.wrap(baseUpstream,
         readAheadBytes = if (stream.method == "WebDAV" && bluRay == null) readAhead else 0) ?: baseUpstream
     val prefetchEnabled = settings.getBoolean("prefetch", !reduced)
-    val prefetch = if (bluRay == null) PlaybackPrefetch.open(this, upstream, server, stream, prefetchEnabled, settings.getInt("rangeMiB", 0)) else null
+    val readNextCache = !reduced && !privatePlayback && settings.getInt("nextMiB", 32) > 0
+    val prefetch = if (bluRay == null) PlaybackPrefetch.open(this, upstream, server, stream,
+        prefetchEnabled || readNextCache, settings.getInt("rangeMiB", 0)) else null
+    val startup = prefetch.takeIf { prefetchEnabled }
     val cachedUpstream = prefetch?.data ?: upstream
     // 外挂音轨由服务器在 PlaybackInfo 中返回，合并播放时也必须通过同一鉴权数据源。
     // 将这些精确地址加入允许集合，避免 CDN 或独立音轨域名被媒体请求保护误拦截。
@@ -361,7 +364,7 @@ internal fun Activity.showPlayer(
         { title, accept -> prompt(title, false, accept) }, information, secondary = true)
     val options = PlayerOptions(player, video, stream, prefs, choices, information, timeline, second, prefetch,
         bluRay, changeAngle)
-    prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
+    startup?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
     player.configure = options::applyPreferences
     if (server == null) options.segmentStatus = "本地标记"
     val segmentReader = if (server == null) null else Thread {
@@ -373,7 +376,7 @@ internal fun Activity.showPlayer(
             if (released) return@post
             options.segments = segments
             options.segmentStatus = serverStatus
-            prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
+            startup?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
         }
         val provider = settings.getString("segmentSource", "关闭").orEmpty()
         val extras = if (provider != "关闭" && segments.map { it.intro }.distinct().size < 2 && !Thread.currentThread().isInterrupted) {
@@ -385,7 +388,7 @@ internal fun Activity.showPlayer(
         handler.post {
             if (released) return@post
             options.community = extras
-            prefetch?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
+            startup?.warm(stream.positionMs, options.creditsTarget(video.durationMs))
             options.segmentStatus = status.joinToString(" / ")
         }
     }.apply { start() }
@@ -630,12 +633,26 @@ internal fun Activity.showPlayer(
     val neighborRead = neighbors?.invoke { before, after ->
         if (!released) controls.adjacent(before, after)
     }
+    var stableSince = android.os.SystemClock.elapsedRealtime()
+    fun pauseNext() {
+        stableSince = android.os.SystemClock.elapsedRealtime()
+        if (nextPrefetch?.cancel(true) == true) nextPrefetch = null
+    }
     val skip = object : Runnable {
         override fun run() {
             if (released || !player.isPlaying) return
             sampleProgress()
             player.monitorFrames()
             if (!player.isPlaying) return
+            if (prepareNext != null && nextPrefetch?.isDone != true) {
+                val wifiOnly = settings.getBoolean("nextWifi", true)
+                val ready = started && player.active.outputReady && player.playbackState == Player.STATE_READY &&
+                    android.os.SystemClock.elapsedRealtime() - stableSince >= 2000
+                if (canWarmNext(ready, privatePlayback, wifiOnly, !wifiOnly || app.onWifi(),
+                        player.currentPosition, player.duration)) {
+                    if (nextPrefetch == null) nextPrefetch = prepareNext()
+                } else if (nextPrefetch != null) pauseNext()
+            }
             if (started && player.active.outputReady) options.updateMarkedSection(controls.updateSkip, controls.skip)
             if (player.isPlaying) handler.postDelayed(this, 500)
         }
@@ -702,6 +719,7 @@ internal fun Activity.showPlayer(
         if (released) return@changed
         updateMediaSession()
         controls.updateBuffering(player.playbackState == Player.STATE_BUFFERING && player.playWhenReady)
+        if (!player.isPlaying || player.playbackState == Player.STATE_BUFFERING) pauseNext()
         if (playing != player.isPlaying) {
             playing = player.isPlaying
             danmaku.invalidate()
@@ -716,8 +734,7 @@ internal fun Activity.showPlayer(
         if (playing && !started && player.active.outputReady) {
             started = true
             onStarted?.invoke()
-            prefetch?.warm(stream.positionMs, options.creditsTarget(player.duration))
-            nextPrefetch = prepareNext?.invoke()
+            startup?.warm(stream.positionMs, options.creditsTarget(player.duration))
             report(Event.START)
         }
         if (requested != player.playWhenReady) {
@@ -729,8 +746,9 @@ internal fun Activity.showPlayer(
         }
     }
     player.seeked = {
+        pauseNext()
         progress.seeked()
-        if (settings.getInt("rangeMiB", 0) > 0) prefetch?.warm(player.currentPosition, null)
+        if (settings.getInt("rangeMiB", 0) > 0) startup?.warm(player.currentPosition, null)
         updateMediaSession()
         danmaku.resetClock()
         if (started) report(Event.PROGRESS)

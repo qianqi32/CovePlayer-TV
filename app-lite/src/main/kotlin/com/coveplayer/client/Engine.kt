@@ -139,3 +139,7 @@ internal fun HttpsOrigin.mediaDataSource(headers: Map<String, String>, stream: c
     val client = resourceClient(headers, playback = true, session = session)
     return session.wrap(DataSource.Factory { SameOriginHttpDataSource(client) })
 }
+
+// Lite 的 Media3 1.1.1 仅合并定位请求。
+@Suppress("UNUSED_PARAMETER")
+internal fun setPreviewScrubbing(player: androidx.media3.exoplayer.ExoPlayer, enabled: Boolean) = Unit

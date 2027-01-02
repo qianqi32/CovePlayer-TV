@@ -3868,6 +3868,12 @@ class Browser(
                     rangeLabel(n) to { prefs.edit().putInt("rangeMiB", n).apply(); reload() }
                 })
         })
+        playback.add("下一集智能预缓存 · ${rangeLabel(prefs.getInt("nextMiB", 32))}" to {
+            choices("下一集智能预缓存 · 低内存设备及 Lite 关闭", ProfileBackup.numbers.getValue("nextMiB").map { n ->
+                (rangeLabel(n) + if (n == 32) "（推荐）" else "") to { prefs.edit().putInt("nextMiB", n).apply(); reload() }
+            })
+        })
+        playback.add(toggle("仅 Wi-Fi 预缓存", "nextWifi", true))
         playback.add("版本选择 · ${prefs.getString("sourceOrder", "自动选择")}" to {
             choices("版本选择", ProfileBackup.labels.getValue("sourceOrder").map { value ->
                 value to { prefs.edit().putString("sourceOrder", value).apply(); reload() }
@@ -4476,12 +4482,12 @@ class Browser(
             } ?: item
             val version = item.sources.find { it.id == stream.sourceId }
             val prepareNext: (() -> java.util.concurrent.Future<*>)? =
-                if (autoNext && !queued && series != null && !stream.hls &&
-                    prefs.getBoolean("prefetch", !activity.reducedMemory())) {
+                if (autoNext && !queued && series != null && !stream.hls && !activity.reducedMemory() &&
+                    prefs.getInt("nextMiB", 32) > 0) {
                     val codecs = audioCodecs()
                     val baseline = baselineOnly()
                     fun(): java.util.concurrent.Future<*> {
-                        return PlaybackPrefetch.warmNext(activity.applicationContext, server, prefs.getInt("rangeMiB", 0)) {
+                        return PlaybackPrefetch.warmNext(activity.applicationContext, server, prefs.getInt("nextMiB", 32)) {
                             server.adjacentEpisode(series, item.id, true)?.let { next ->
                                 val position = resumePosition(next.positionMs)
                                 val native = playbackKernel(prefs, next.id) != EXO

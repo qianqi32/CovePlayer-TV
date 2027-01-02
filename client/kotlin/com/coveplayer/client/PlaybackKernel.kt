@@ -152,6 +152,7 @@ internal abstract class PlaybackKernel(val name: String) {
     open val isPlaying get() = playbackState == Player.STATE_READY && playWhenReady
     abstract fun start(position: Long, play: Boolean)
     abstract fun setPlaying(play: Boolean)
+    open fun scrubbing(enabled: Boolean) = Unit
     abstract fun seekTo(position: Long)
     abstract fun configure(speed: Float, resize: Int, size: Float, margin: Float, color: Int)
     abstract fun tracks(type: Int): List<AudioSubtitleTrack>
@@ -280,6 +281,8 @@ internal class KernelSession(
         pause()
         active.stepFrame(backward)
     }
+
+    fun scrubbing(enabled: Boolean) { if (::active.isInitialized) active.scrubbing(enabled) }
 
     fun seekTo(position: Long) {
         val resume = cancelSkip()

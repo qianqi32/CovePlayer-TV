@@ -10,11 +10,12 @@ import org.json.JSONObject
 
 // 云同步仅使用观影偏好白名单。队列和标记仅在用户明确选择时写入本地文件。
 internal object ProfileBackup {
-    private val flags = setOf("dmScroll", "dmTop", "dmBottom", "dmMerge", "dmLocal", "detailWarm", "prefetch", "next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
+    private val flags = setOf("dmScroll", "dmTop", "dmBottom", "dmMerge", "dmLocal", "detailWarm", "nextWifi", "prefetch", "next", "skipIntro", "skipCredits", "disabled", "homeResume", "dmReduced",
         "rememberSearch", "reduceEffects", "kernelFallback", "rememberKernel", "directResume", "simpleHud",
         "hudLogo", "hudServer", "hudClock", "hudNetwork", "hudFollow", "hudHeat", "hudThumbnail", "hudOsd", "confirmExit")
     val numbers = mapOf(
         "refreshPauseMs" to listOf(0, 1500, 2500),
+        "nextMiB" to listOf(0, 32, 64, 128),
         "rangeMiB" to listOf(0, 8, 16, 32, 64, 128),
         "seekForward" to (1..600).toList(), "seekBack" to (1..600).toList(),
         "hudSeconds" to listOf(3, 5, 8, 10, 15, 30),

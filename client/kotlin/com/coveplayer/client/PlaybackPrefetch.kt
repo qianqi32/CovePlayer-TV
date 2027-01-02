@@ -25,8 +25,20 @@ import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun canWarmNext(ready: Boolean, privateMode: Boolean, wifiOnly: Boolean, wifi: Boolean,
+                         position: Long, duration: Long) =
+    ready && !privateMode && (!wifiOnly || wifi) &&
+        (position >= 60_000L || duration > 0 && position >= (duration + 1) / 2)
+
+@Suppress("DEPRECATION")
+internal fun Context.onWifi(): Boolean {
+    val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+    val network = manager.activeNetworkInfo
+    return network?.isConnected == true && network.type == android.net.ConnectivityManager.TYPE_WIFI
+}
+
 internal object PlaybackPrefetch {
-    private const val MAX_CACHE_BYTES = 160L * 1024 * 1024
+    private const val MAX_CACHE_BYTES = 320L * 1024 * 1024
     private const val LOW_CACHE_BYTES = 16L * 1024 * 1024
     private const val WARM_BYTES = 512L * 1024
     private const val MAX_WARM_BYTES = 4L * 1024 * 1024
@@ -44,7 +56,7 @@ internal object PlaybackPrefetch {
     @Synchronized
     fun open(context: Context, upstream: DataSource.Factory, server: com.coveplayer.core.Server?,
              stream: com.coveplayer.core.Stream, enabled: Boolean, mib: Int = 0): Session? {
-        if (!enabled || server == null || stream.hls || stream.method !in setOf("DirectPlay", "DirectStream")) return null
+        if (!enabled || server == null || stream.live || stream.hls || stream.method !in setOf("DirectPlay", "DirectStream")) return null
         val uri = Uri.parse(stream.url)
         val path = uri.path.orEmpty().lowercase()
         if (uri.scheme !in listOf("https", "http") || path.endsWith(".m3u8") || path.endsWith(".mpd") ||
@@ -83,8 +95,9 @@ internal object PlaybackPrefetch {
     fun warmNext(context: Context, server: com.coveplayer.core.Server,
                  mib: Int = 0, prepare: () -> com.coveplayer.core.Stream?): java.util.concurrent.Future<*> =
         executor.submit {
+            if (privatePlayback || context.reducedMemory()) return@submit
             val stream = runCatching(prepare).getOrNull() ?: return@submit
-            if (Thread.currentThread().isInterrupted) return@submit
+            if (privatePlayback || Thread.currentThread().isInterrupted) return@submit
             val upstream = server.origin.mediaDataSource(stream.headers)
             val session = open(context, upstream, server, stream, enabled = true, mib = mib) ?: return@submit
             try { session.warmNow(stream.positionMs, null) } finally { session.close() }
