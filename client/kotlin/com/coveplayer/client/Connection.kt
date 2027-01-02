@@ -95,7 +95,7 @@ internal val http = OkHttpClient.Builder()
     .dns(object : Dns {
         override fun lookup(hostname: String) = ipv4First(Dns.SYSTEM.lookup(hostname))
     })
-    .apply { if (android.os.Build.VERSION.SDK_INT in 16..20) enableLegacyTls() }
+    .apply { configureServerTls() }
     .proxySelector(AppProxy.Selector())
     .proxyAuthenticator { route, response ->
         val auth = route?.let { NodeSubscription.authorization(it.proxy()) }
@@ -174,7 +174,11 @@ internal fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call)
         } catch (error: RateLimited) {
             throw ServerError(error.message!!, 429)
         } catch (error: IOException) {
-            throw StageFailure(networkMessage(error, trace.phase, trace.channel), error)
+            val rejected = generateSequence<Throwable>(error) { it.cause }.take(12).filterIsInstance<RejectedCertificate>().firstOrNull()
+            val target = URI(url)
+            val cause = if (rejected == null) error else CertificatePrompt(
+                certificateKey(target.host, if (target.port == -1) 443 else target.port), rejected.leaf, error)
+            throw StageFailure(networkMessage(error, trace.phase, trace.channel), cause)
         }
     }
 }

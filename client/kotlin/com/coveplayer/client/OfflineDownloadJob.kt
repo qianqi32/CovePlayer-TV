@@ -60,6 +60,7 @@ class OfflineDownloadJob : JobService() {
     override fun onCreate() {
         super.onCreate()
         val network = getSharedPreferences("network", Context.MODE_PRIVATE)
+        TrustedCertificates.load(this)
         lanHttpEnabled = network.getBoolean("lanHttp", true)
         AppProxy.load(network)
     }

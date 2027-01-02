@@ -26,6 +26,7 @@ internal class TvArtworkProvider : ContentProvider() {
         fun artwork(app: Context, account: Account, source: String): String {
             val fallback = "android.resource://${app.packageName}/${app.applicationInfo.icon}"
             if (source.isBlank()) return fallback
+            TrustedCertificates.load(app)
             val origin = runCatching { HttpsOrigin(account.address) { lanHttpEnabled } }.getOrNull() ?: return fallback
             if (!origin.allowsResource(source)) return fallback
             return try {

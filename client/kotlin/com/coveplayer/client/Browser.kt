@@ -50,6 +50,7 @@ class Browser(
     val cardScale get() = when (prefs.getString("cardSize", "中")) { "大" -> 1.23; "小" -> 0.78; else -> 1.0 }
     private val network = activity.getSharedPreferences("network", Activity.MODE_PRIVATE)
     init {
+        TrustedCertificates.load(activity)
         lanHttpEnabled = network.getBoolean("lanHttp", true)
         AppProxy.load(network)
         TvDiagnostics.install(activity)
@@ -445,7 +446,13 @@ class Browser(
                     playbackHost.abortPending()
                     val reason = failureMessage(error)
                     render(current, reason)
-                    if (formRequest) return@runOnUiThread
+                    if (formRequest) {
+                        val problem = generateSequence(error) { it.cause }.take(12).filterIsInstance<CertificatePrompt>().firstOrNull()
+                        if (problem != null) TrustedCertificates.confirm(activity, problem) {
+                            if (visible && owner == navigationId && formVisible) readMedia(message, read, display)
+                        }
+                        return@runOnUiThread
+                    }
                     choices(reason, listOf("重试" to { readMedia(message, read, display) }, "切换账号" to ::chooseAccount,
                         "本地视频" to ::localMedia))
                 }
@@ -866,6 +873,7 @@ class Browser(
         if (library != null) options.add("添加服务器" to ::addServer)
         options.add("查找局域网服务器" to ::findServers)
         options.add("手机扫码配置" to ::phoneSetup)
+        options.add("信任的服务器证书" to { TrustedCertificates.manage(activity) })
         options.add("应用内代理" to { proxySettings() })
         options.add(dlnaOption())
         options.add(lanHttpOption())
@@ -3932,7 +3940,11 @@ class Browser(
                     }
                 })
             }))
-        groups.add("网络访问" to listOf("网络诊断" to {
+        groups.add("网络访问" to listOf("信任的服务器证书" to { TrustedCertificates.manage(activity) },
+            ("媒体流启用 HTTP/2 · " + if (AppProxy.mediaHttp2) "开" else "关") to {
+            network.edit().putBoolean("mediaHttp2", !AppProxy.mediaHttp2).apply()
+            information("媒体流协议", "下次播放生效，关闭时使用 HTTP/1.1")
+        }, "网络诊断" to {
             submit("正在检查服务器连接…", { TvDiagnostics.diagnose(current.server.account.address) }) { result ->
                 panel("服务器网络诊断", listOf("扫码导出脱敏日志" to ::phoneSetup, "关闭" to {}), description = result)
             }

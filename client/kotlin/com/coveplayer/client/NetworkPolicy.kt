@@ -40,6 +40,7 @@ internal object AppProxy {
     val embedded get() = nodeEngine != null && prefs?.getBoolean("useMihomo", false) == true
     val endpoint get() = if (embedded) "Mihomo · 节点 ${(prefs?.getInt("nodeIndex", 0) ?: 0) + 1}" else configured?.label
     val enabled get() = prefs?.getBoolean("proxyEnabled", false) == true
+    val mediaHttp2 get() = prefs?.getBoolean("mediaHttp2", false) == true
     val media get() = prefs?.getBoolean("proxyMedia", false) == true
 
     fun load(network: SharedPreferences) {
