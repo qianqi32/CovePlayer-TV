@@ -90,6 +90,28 @@ class HttpsOrigin(address: String, private val allowLanHttp: () -> Boolean = { f
         }
     }
 
+    @Volatile var embyStreams = false
+    @Volatile var streamUrlPrefix = ""
+        private set
+
+    fun alternateStream(url: String): String? {
+        if (!embyStreams || !sameServer(url)) return null
+        val path = origin.rawPath.trimEnd('/')
+        if (path.endsWith("/emby", true)) return null
+        val target = URI(url)
+        if (!target.rawPath.startsWith("$path/Videos/", true)) return null
+        val offset = target.scheme.length + 3 + target.rawAuthority.length + path.length
+        return url.substring(0, offset) + "/emby" + url.substring(offset)
+    }
+
+    fun rememberStreamPrefix() { streamUrlPrefix = "/emby" }
+    fun streamUrl(url: String) = if (streamUrlPrefix.isEmpty()) url else alternateStream(url) ?: url
+
+    fun allowsMedia(url: String): Boolean {
+        val target = parse(url) ?: return false
+        return target.host != null && target.rawUserInfo == null && target.scheme.lowercase() in setOf("http", "https")
+    }
+
     fun allowsResource(url: String): Boolean {
         val target = parse(url) ?: return false
         return target.host != null && target.userInfo == null &&

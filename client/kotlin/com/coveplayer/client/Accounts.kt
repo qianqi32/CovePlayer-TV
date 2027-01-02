@@ -111,7 +111,7 @@ class Accounts(private val context: Context) {
         return Account(entry.getString("address"), id, entry.getString("user"),
             entry.getString("name"), token, entry.getBoolean("jellyfin"), entry.optString("serverId"),
             entry.optString("serverName"), entry.opt("avatarTag") as? String,
-            entry.optString("origin"))
+            entry.optString("origin"), entry.optBoolean("fnos"))
     }
 
     fun login(address: String, name: String, password: String, importing: Boolean = false,
@@ -170,7 +170,7 @@ class Accounts(private val context: Context) {
         val entry = JSONObject().put("address", account.address).put("user", account.userId)
             .put("name", account.name).put("jellyfin", account.jellyfin).put("serverId", account.serverId)
             .put("serverName", account.serverName).put("avatarTag", account.avatarTag)
-            .put("origin", account.rootAddress)
+            .put("origin", account.rootAddress).put("fnos", account.fnos)
         if (Build.VERSION.SDK_INT >= 23) {
             entry.put("encrypted", TokenKey.encrypt(account.deviceId, account.token))
         } else {
@@ -200,6 +200,7 @@ class Accounts(private val context: Context) {
             val entry = database.get(account.deviceId) ?: throw ServerError("账号已移除")
             entry.put("address", account.address)
             if (entry.optString("origin").isBlank()) entry.put("origin", account.rootAddress)
+            entry.put("fnos", account.fnos)
             if (entry.optString("serverId").isBlank() && account.serverId.isNotBlank()) {
                 entry.put("serverId", account.serverId)
             }
