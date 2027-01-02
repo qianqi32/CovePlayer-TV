@@ -22,36 +22,40 @@ internal class LanSyncServer(private val store: LanSyncStore, port: Int = 18934)
     fun close() = runCatching { listener.close() }
 
     private fun serve(socket: Socket) {
-        socket.use {
-            val source = it.inetAddress
+        try {
+            socket.soTimeout = 10000
+            val source = socket.inetAddress
             if (!(source.isLoopbackAddress || source is Inet4Address && source.isSiteLocalAddress)) return
-            val input = BufferedInputStream(it.getInputStream())
+            val input = BufferedInputStream(socket.getInputStream())
             val request = readRequest(input) ?: return
-            if (request.first != "POST") { reply(it, 404, "{}"); return }
+            if (request.first != "POST") { reply(socket, 404, "{}"); return }
             if (request.second == "/sync") {
                 val body = JSONObject(String(request.third, Charsets.UTF_8))
                 val deviceId = body.optString("deviceId")
                 val nonce = decode(body.optString("nonce"))
                 val ciphertext = decode(body.optString("ciphertext"))
-                if (nonce.size != 12 || ciphertext.size < 16) { reply(it, 400, "{}"); return }
+                if (nonce.size != 12 || ciphertext.size < 16) { reply(socket, 400, "{}"); return }
                 try {
                     decrypt(deviceId, nonce, ciphertext)
-                    reply(it, 200, JSONObject().put("ok", true).put("deviceId", deviceId).put("appliedGroups", 0).toString())
-                } catch (_: Exception) { reply(it, 401, "{}") }
+                    reply(socket, 200, JSONObject().put("ok", true).put("deviceId", deviceId).put("appliedGroups", 0).toString())
+                } catch (_: Exception) { reply(socket, 401, "{}") }
                 return
             }
-            if (request.second != "/pair") { reply(it, 404, "{}"); return }
+            if (request.second != "/pair") { reply(socket, 404, "{}"); return }
             val body = JSONObject(String(request.third, Charsets.UTF_8))
             val pairingId = body.optString("pairingId")
             val key = decode(body.optString("key"))
-            if (!store.consumePairing(pairingId, key)) { reply(it, 401, "{}"); return }
+            if (!store.consumePairing(pairingId, key)) { reply(socket, 401, "{}"); return }
             val deviceId = body.optString("deviceId").ifBlank { randomId() }
             store.saveDevice(deviceId, key, body.optString("deviceName", "手机"))
-            reply(it, 200, JSONObject().put("deviceId", deviceId).put("expiresIn", 86400).toString())
+            reply(socket, 200, JSONObject().put("deviceId", deviceId).put("expiresIn", 86400).toString())
+        } finally {
+            runCatching { socket.close() }
         }
     }
 
     fun decrypt(deviceId: String, nonce: ByteArray, ciphertext: ByteArray): ByteArray {
+        if (android.os.Build.VERSION.SDK_INT < 19) throw UnsupportedOperationException("局域网同步需要 Android 4.4 或更高版本")
         val key = store.keyFor(deviceId) ?: throw SecurityException("device revoked")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, nonce))
@@ -59,6 +63,7 @@ internal class LanSyncServer(private val store: LanSyncStore, port: Int = 18934)
     }
 
     fun encrypt(deviceId: String, plain: ByteArray): JSONObject {
+        if (android.os.Build.VERSION.SDK_INT < 19) throw UnsupportedOperationException("局域网同步需要 Android 4.4 或更高版本")
         val key = store.keyFor(deviceId) ?: throw SecurityException("device revoked")
         val nonce = ByteArray(12).also(random::nextBytes)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

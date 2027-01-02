@@ -9,7 +9,7 @@ import java.util.concurrent.ConcurrentHashMap
 internal class LanSyncStore(context: Context) {
     private val prefs = context.getSharedPreferences("cove-lan-sync", Context.MODE_PRIVATE)
     private val random = SecureRandom()
-    private val revoked = ConcurrentHashMap.newKeySet<String>()
+    private val revoked = java.util.Collections.newSetFromMap(ConcurrentHashMap<String, Boolean>())
 
     data class Pairing(val id: String, val key: ByteArray, val expiresAt: Long)
 
