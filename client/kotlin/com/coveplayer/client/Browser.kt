@@ -114,6 +114,7 @@ class Browser(
             val type = when {
                 product.contains("Jellyfin", true) -> "Jellyfin"
                 product.contains("Emby", true) -> "Emby"
+                product.contains("fnos", true) || "飞牛" in product -> "飞牛影视"
                 info.optString("Id").isNotBlank() && info.optString("ServerName").isNotBlank() -> "类型未知"
                 else -> throw ServerError("未识别到 Emby 或 Jellyfin 服务器")
             }
@@ -313,6 +314,7 @@ class Browser(
     }
 
     fun stop(destroy: Boolean = false) {
+        library?.server?.clearPlaybackCache()
         if (destroy) mcp.stop()
         visible = false
         pendingTv = null
@@ -507,8 +509,9 @@ class Browser(
             activity.window.decorView.postDelayed({
                 if (visible && library === next && player == null && !busy) {
                     detailWarm = PlaybackPrefetch.warmNext(activity.applicationContext, next.server, amount) {
-                        next.server.playback(detail.copy(positionMs = at), false, audioCodecs(), baselineOnly(),
-                            videoCodecs = declaredVideoCodecs(prefs), allowDolbyVision = policy::preserve, dolbyVisionBaseLayer = policy::baseLayer, sourceOrder = sourceOrder)
+                        val native = playbackKernel(prefs, detail.id) != EXO
+                        next.server.playback(detail.copy(positionMs = at), false, audioCodecs(), !native && baselineOnly(),
+                            videoCodecs = declaredVideoCodecs(native), nativeKernel = native, allowDolbyVision = policy::preserve, dolbyVisionBaseLayer = policy::baseLayer, sourceOrder = sourceOrder)
                     }
                 }
             }, 450)
@@ -531,7 +534,10 @@ class Browser(
     private fun switch(next: Library?) {
         addingServer = false
         serverForm.stop()
-        if (library?.server !== next?.server) castSender?.close()
+        if (library?.server !== next?.server) {
+            library?.server?.clearPlaybackCache()
+            castSender?.close()
+        }
         val previousAccount = library?.server?.account?.deviceId
         val nextAccount = next?.server?.account?.deviceId
         if (previousAccount != null && previousAccount != nextAccount) TvSystemSync.clear(activity, previousAccount)
@@ -4398,11 +4404,13 @@ class Browser(
         }
         submit("正在准备播放…", {
             atStage("获取播放地址") {
+                val native = playbackKernel(prefs, item.id, request.kernel) != EXO
                 fun negotiate(forceTranscode: Boolean, version: String?) =
-                    server.playback(item.copy(positionMs = startPosition), forceTranscode, audioCodecs(), baselineOnly(),
+                    server.playback(item.copy(positionMs = startPosition), forceTranscode, audioCodecs(), !native && baselineOnly(),
                         version, audio, subtitle, listOf(6000000, 6000000, 3000000, 1000000)[mode],
-                        declaredVideoCodecs(prefs), { !request.retryBaseLayer && dolbyPolicy.preserve(it) }, dolbyPolicy::baseLayer,
-                        allowDiscImage = IsoNative.available, sourceOrder = order)
+                        declaredVideoCodecs(native), { !request.retryBaseLayer && dolbyPolicy.preserve(it) }, dolbyPolicy::baseLayer,
+                        allowDiscImage = IsoNative.available, sourceOrder = order,
+                        nativeKernel = native, fresh = request.refreshes > 0)
                 val stream = negotiate(transcode, source)
                 val uri = android.net.Uri.parse(stream.url)
                 val title = try {
@@ -4471,8 +4479,9 @@ class Browser(
                         return PlaybackPrefetch.warmNext(activity.applicationContext, server, prefs.getInt("rangeMiB", 0)) {
                             server.adjacentEpisode(series, item.id, true)?.let { next ->
                                 val position = resumePosition(next.positionMs)
-                                server.playback(next.copy(positionMs = position), false, codecs, baseline,
-                                    videoCodecs = declaredVideoCodecs(prefs), allowDolbyVision = dolbyPolicy::preserve,
+                                val native = playbackKernel(prefs, next.id) != EXO
+                                server.playback(next.copy(positionMs = position), false, codecs, !native && baseline,
+                                    videoCodecs = declaredVideoCodecs(native), nativeKernel = native, allowDolbyVision = dolbyPolicy::preserve,
                                     dolbyVisionBaseLayer = dolbyPolicy::baseLayer, sourceOrder = order)
                             }
                         }
@@ -4547,6 +4556,7 @@ class Browser(
                 if (pendingTv != null) return@showPlayer openPendingTv()
                 if (visible) {
                     when {
+                        request.canRefresh(stream, error) -> play(current, request.refreshed(stream, at))
                         !request.retryBaseLayer && stream.canRetryDolbyVisionBaseLayer && error?.canRetryBaseLayer == true -> {
                             TvDiagnostics.record("Dolby Vision · $error · 重试 HEVC 基础层")
                             android.widget.Toast.makeText(activity, "杜比视界播放失败，正在使用 HEVC 基础层",

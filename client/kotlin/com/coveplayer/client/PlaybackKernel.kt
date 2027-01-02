@@ -360,6 +360,7 @@ internal class KernelSession(
 
     private fun switchTo(name: String) {
         if (switching || released) return
+        stream.activeKernel = name
         if (cancelSkip()) requestedPlay = true
         tempSpeed = null
         if (::active.isInitialized) {

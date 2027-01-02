@@ -20,7 +20,7 @@ internal fun HttpsOrigin.httpRangeSource(headers: Map<String, String>, followRed
 }
 
 @Suppress("DEPRECATION_ERROR")
-private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource(true) {
+internal open class HttpRangeSource(private val client: Call.Factory, private val media: Boolean = false) : BaseDataSource(true) {
     private var call: Call? = null
     private var response: Response? = null
     private var current: Uri? = null
@@ -31,6 +31,10 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
         val position = dataSpec.position
         val requested = dataSpec.length
         val builder = Request.Builder().url(dataSpec.uri.toString()).header("Accept-Encoding", "identity")
+        if (media) {
+            dataSpec.httpRequestHeaders.forEach { (key, value) -> builder.header(key, value) }
+            if (dataSpec.httpMethod == DataSpec.HTTP_METHOD_HEAD) builder.head()
+        }
         if (position > 0 || requested >= 0) {
             val end = if (requested >= 0) {
                 if (requested - 1 > Long.MAX_VALUE - position) throw IOException("HTTP 请求范围过大")
@@ -54,8 +58,10 @@ private class HttpRangeSource(private val client: Call.Factory) : BaseDataSource
                 val contentRange = reply.header("Content-Range").orEmpty()
                 val size = when (reply.code()) {
                     200 -> {
-                        if (position > 0) throw IOException("HTTP 未按请求返回媒体范围")
-                        reply.body()?.contentLength() ?: throw SocketException("HTTP 响应没有媒体内容")
+                        if (position > 0 && !media) throw IOException("HTTP 未按请求返回媒体范围")
+                        val body = reply.body() ?: throw SocketException("HTTP 响应没有媒体内容")
+                        if (position > 0) body.source().skip(position)
+                        if (body.contentLength() < 0) -1L else body.contentLength() - position
                     }
                     206 -> {
                         val match = range.matchEntire(contentRange)

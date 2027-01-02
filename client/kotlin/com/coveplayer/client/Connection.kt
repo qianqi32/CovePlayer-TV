@@ -105,7 +105,8 @@ internal val http = OkHttpClient.Builder()
     .followRedirects(false)
     .addNetworkInterceptor { chain ->
         val url = chain.request().url()
-        if (!url.isHttps && (!lanHttpEnabled || !HttpsOrigin.isLanAddress(url.host()))) {
+        if (!url.isHttps && chain.request().tag(SessionRedirectCache::class.java) == null &&
+            (!lanHttpEnabled || !HttpsOrigin.isLanAddress(url.host()))) {
             throw IOException("仅允许已开启的局域网 HTTP 连接")
         }
         val target = url.uri()
@@ -134,6 +135,10 @@ private val api = http.newBuilder()
     .callTimeout(28, TimeUnit.SECONDS)
     .build()
 
+private val jellyfinPlayback by lazy {
+    api.newBuilder().readTimeout(60, TimeUnit.SECONDS).callTimeout(90, TimeUnit.SECONDS).build()
+}
+
 internal val transport = serverTransport { it.execute() }
 internal val mcpProbeTransport by lazy {
     serverTransport(api.newBuilder().callTimeout(1200, TimeUnit.MILLISECONDS).build()) { it.execute() }
@@ -154,7 +159,9 @@ internal fun serverTransport(client: OkHttpClient = api, execute: (okhttp3.Call)
         val trace = RequestTrace(listOfNotNull(headers["X-Emby-Token"], body?.optString("Pw"), body?.optString("pw")))
         request.tag(RequestTrace::class.java, trace)
         try {
-            execute(client.newCall(request.build())).use { response ->
+            val slow = headers.containsKey("X-Emby-Language") && URI(url).path.endsWith("/PlaybackInfo", true)
+            val selected = if (slow && client === api) jellyfinPlayback else client
+            execute(selected.newCall(request.build())).use { response ->
                 val code = response.code()
                 val html = response.header("Content-Type").orEmpty().contains("html", true)
                 if (code !in 200..299) {
@@ -257,29 +264,44 @@ internal fun openLibrary(context: android.content.Context, server: Server, query
 
 // 图床、STRM 和 HLS 可能跳到外部 CDN。仅在当前连接同源时注入认证头。
 @Suppress("DEPRECATION_ERROR")
-internal fun HttpsOrigin.resourceClient(headers: Map<String, String>, playback: Boolean = false) = http.newBuilder()
+internal fun HttpsOrigin.resourceClient(headers: Map<String, String>, playback: Boolean = false,
+                                        session: SessionRedirectCache? = null) = http.newBuilder()
         .proxySelector(AppProxy.Selector(endpoint, playback))
-        .apply { if (playback) protocols(listOf(okhttp3.Protocol.HTTP_1_1)) }
+        .apply {
+            if (playback) {
+                if (!AppProxy.mediaHttp2) protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+                addInterceptor(session ?: SessionRedirectCache(this@resourceClient, null))
+            }
+        }
         .followRedirects(true)
         .followSslRedirects(playback || cleartext)
         .addNetworkInterceptor { chain ->
-            val request = chain.request().newBuilder()
-            if (playback) request.header("Accept-Encoding", "identity")
-            val url = chain.request().url().toString()
-            val target = okhttp3.HttpUrl.parse(url)
-            if (target == null || target.username().isNotEmpty() || target.scheme() !in listOf("http", "https") ||
-                !playback && !allowsResource(url)) throw IOException("媒体地址超出允许的连接范围")
-            val sameOrigin = sameServer(url)
-            if (playback && request.build().header("Range") == null) request.header("Range", "bytes=0-")
-            headers.forEach { (key, value) ->
-                if (sameOrigin) request.header(key, value) else request.removeHeader(key)
-            }
-            val first = chain.proceed(request.build())
-            if (playback && first.code() in listOf(400, 416) && chain.request().header("Range") == null) {
-                first.close()
-                chain.proceed(request.removeHeader("Range").build())
-            } else first
+            chain.proceed(resourceRequest(chain.request(), headers, playback))
         }.build()
+
+@Suppress("DEPRECATION_ERROR")
+internal fun HttpsOrigin.resourceRequest(incoming: Request, headers: Map<String, String>, playback: Boolean): Request {
+    val request = incoming.newBuilder()
+    val target = incoming.url()
+    val url = target.toString()
+    if (target.uri().rawUserInfo != null || (!playback || sameServer(url)) && !allowsResource(url))
+        throw IOException("媒体地址超出允许的连接范围")
+    if (sameServer(url)) {
+        headers.forEach { (key, value) -> request.header(key, value) }
+    } else {
+        val token = headers["X-Emby-Token"]
+        if (!token.isNullOrEmpty() && (target.uri().path + "?" + target.query().orEmpty()).contains(token))
+            throw IOException("跨域地址含服务器凭据")
+        for (name in incoming.headers().names()) {
+            if (name.lowercase() !in mediaHeaders) request.removeHeader(name)
+        }
+    }
+    if (playback) request.header("Accept-Encoding", "identity")
+    return request.build()
+}
+
+private val mediaHeaders = setOf("host", "connection", "user-agent", "range", "accept", "accept-language",
+    "accept-encoding", "if-range", "if-none-match", "if-modified-since", "cache-control")
 
 fun failureMessage(error: Throwable): String = when (error) {
     is ServerError -> error.message!!

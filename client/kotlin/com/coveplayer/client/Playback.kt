@@ -33,11 +33,18 @@ internal val videoCodecs by lazy {
     codecs.toSet()
 }
 
-internal fun declaredVideoCodecs(prefs: android.content.SharedPreferences): Set<String> {
-    val kernel = prefs.getString("kernel", AUTO)
-    if (kernel == "MPV" || kernel == "MDK") return setOf("h264", "hevc", "av1", "vp9", "vp8", "mpeg4", "mpeg2video", "dolby-vision")
-    return videoCodecs
+internal fun playbackKernel(prefs: android.content.SharedPreferences, id: String, explicit: String? = null): String {
+    if (kernels.size == 1) return EXO
+    val remembered = if (prefs.getBoolean("rememberKernel", false)) prefs.getString("kernel-$id", null) else null
+    val selected = explicit ?: remembered ?: prefs.getString("kernel", AUTO)
+    val requested = kernels.firstOrNull { it == selected } ?: EXO
+    fun cooling(name: String) = prefs.getLong("kernel-cooldown-v2-kernel-$id-$name", 0L) > System.currentTimeMillis()
+    return if (explicit == null && prefs.getBoolean("kernelFallback", true) && cooling(requested))
+        kernels.firstOrNull { !cooling(it) } ?: requested else requested
 }
+
+internal fun declaredVideoCodecs(native: Boolean) = if (native)
+    setOf("h264", "hevc", "av1", "vp9", "vp8", "mpeg4", "mpeg2video", "dolby-vision") else videoCodecs
 
 internal data class RemotePlaybackState(val title: String, val position: Long, val duration: Long,
                                        val state: String, val seekable: Boolean)
@@ -180,7 +187,7 @@ internal fun Activity.showPlayer(
     val baseUpstream = bluRay?.dataSource ?: when {
         smb != null -> androidx.media3.datasource.DataSource.Factory { smb.Source() }
         stream.method == "WebDAV" -> requireNotNull(origin).httpRangeSource(stream.headers)
-        origin != null -> origin.mediaDataSource(stream.headers)
+        origin != null -> origin.mediaDataSource(stream.headers, stream)
         else -> androidx.media3.datasource.DefaultDataSource.Factory(this)
     }
     // SMB/WebDAV 的随机读取属于当前播放会话，退出时统一释放底层响应，避免跳播后旧请求继续占用线路。
@@ -200,8 +207,8 @@ internal fun Activity.showPlayer(
         // 不把令牌放在 DataSpec 中，避免 Media3 在跳转时复用原请求头。
         if (server == null && remoteOrigin == null && spec.uri.toString() !in localUris) throw IOException("仅允许读取所选文件")
         if (remoteOrigin != null && !remoteOrigin.allowsResource(spec.uri.toString())) throw IOException("投屏媒体请求地址不受允许")
-        if (server != null && spec.uri.toString() !in localUris && !server.origin.allowsResource(spec.uri.toString())) {
-            throw IOException("媒体请求须使用 HTTPS 或当前局域网服务器的 HTTP 地址")
+        if (server != null && spec.uri.toString() !in localUris && !server.origin.allowsMedia(spec.uri.toString())) {
+            throw IOException("媒体地址格式无效")
         }
         spec
     }
@@ -453,7 +460,7 @@ internal fun Activity.showPlayer(
     fun loadServerSubtitle(sub: com.coveplayer.core.ExternalSubtitle, destination: SubtitleTimeline) {
         val tag = "server-${sub.index}"
         val subOrigin = server?.origin ?: com.coveplayer.core.HttpsOrigin(sub.url)
-        val client = subOrigin.resourceClient(stream.headers)
+        val client = subOrigin.resourceClient(server?.headers ?: stream.headers, playback = server != null)
         val language = sub.language?.takeUnless { it.isBlank() || it == "und" }
         if (destination === timeline && !privatePlayback && language != null) prefs.edit().remove("disabled").putString("text", language).apply()
         destination.load(tag = tag) {

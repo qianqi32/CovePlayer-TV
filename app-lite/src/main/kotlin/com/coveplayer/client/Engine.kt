@@ -134,6 +134,8 @@ internal fun observeExoAudioOutput(
     @Suppress("UNUSED_PARAMETER") player: androidx.media3.exoplayer.ExoPlayer,
     @Suppress("UNUSED_PARAMETER") outputChanged: (ExoAudioOutput?) -> Unit
 ) = Unit
-fun HttpsOrigin.mediaDataSource(headers: Map<String, String>) = DataSource.Factory {
-    SameOriginHttpDataSource(this, http.sslSocketFactory(), headers)
+internal fun HttpsOrigin.mediaDataSource(headers: Map<String, String>, stream: com.coveplayer.core.Stream? = null): DataSource.Factory {
+    val session = SessionRedirectCache(this, stream)
+    val client = resourceClient(headers, playback = true, session = session)
+    return session.wrap(DataSource.Factory { SameOriginHttpDataSource(client) })
 }
